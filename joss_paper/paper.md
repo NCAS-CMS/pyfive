@@ -51,6 +51,11 @@ affiliations:
    index: 7
  - name: Independent Researcher, USA.
    index: 8
+reviewers:
+  - github: Zeitsperre
+    given-names: Trevor James
+    surname: Smith
+    orcid: 0000-0001-5393-8359
 
 date: 14 December 2025
 bibliography: paper.bib
