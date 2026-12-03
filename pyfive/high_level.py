@@ -442,7 +442,9 @@ class File(Group):
 
     def close(self):
         """Close the file."""
-        if self._close:
+        # close() is also the finalizer, so it can run on a File whose
+        # __init__ failed before these attributes were set.
+        if getattr(self, "_close", False) and hasattr(self, "_fh"):
             self._fh.close()
 
     __del__ = close
