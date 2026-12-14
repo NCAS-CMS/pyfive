@@ -56,6 +56,10 @@ reviewers:
     given-names: Trevor James
     surname: Smith
     orcid: 0000-0001-5393-8359
+  - github: dostuffthatmatters
+    given-names: Moritz
+    surname: Oliveira Makowski
+    orcid: 0000-0002-2948-2993
 
 date: 14 December 2025
 bibliography: paper.bib
