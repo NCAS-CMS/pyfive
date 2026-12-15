@@ -10,17 +10,17 @@ exclude: |
   codecov.yml|
   ^.github/|
   ^doc/|
-  # JOSS paper related
-  ^paper.md|
-  ^paper.bib|
-  ^build_paper.sh|
-  ^apa.csl
+  paper.md|
+  paper.bib|
+  paper.pdf|
+  ^joss_paper/
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:
       - id: check-added-large-files
+        exclude: ^tests/data/(cmip_bad_eg\.nc|Data_20230106_01_014\.mat)$
       - id: check-ast
       - id: check-case-conflict
       - id: check-merge-conflict
@@ -29,7 +29,7 @@ repos:
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
   - repo: https://github.com/adrienverge/yamllint
-    rev: 'v1.37.1'
+    rev: 'v1.38.0'
     hooks:
       - id: yamllint
   # codespell is always iffy; we can turn it on if we want to
@@ -39,13 +39,13 @@ repos:
   #     - id: codespell
   #       additional_dependencies: [tomli]  # required for Python 3.10
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: "v0.14.9"
+    rev: "v0.17.6"
     hooks:
       - id: ruff-check
         args: [--fix]
       - id: ruff-format
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: 'v1.19.1'
+    rev: 'v2.4.1'
     hooks:
       - id: mypy
         additional_dependencies:

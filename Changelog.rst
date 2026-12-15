@@ -1,10 +1,59 @@
-Version ?.?.?
+Version 1.1.0
 -------------
 
 **2026-??-??**
 
+- Fix variable-length string reads from partially occupied chunks by ignoring heap references outside the dataset extent. Closes #297 by `Bryan Lawrence <https://github.com/bnlawrence>`_
+- Update ``DataObjects._get_attributes_from_attr_info`` to parse version and flag bits dynamically before reading addressess. Closes #294 by `David Hassell <https://github.com/davidhassell>`_ in https://github.com/NCAS-CMS/pyfive/pull/295
+
+Version 1.3.0
+-------------
+
+**2026-10-20**
+
+**Highlights**
+
+* Fix performance issues for fletcher32 via use of numcodecs. Closes #281 by `Bryan Lawrence <https://github.com/bnlawrence>`_ in https://github.com/NCAS-CMS/pyfive/pull/282
+* New ``p5check`` command (``pyfive.p5check.check_layout``) which checks local or remote (``https://``, ``s3://``) files; detect fragmented chunk-index metadata and unit chunk sizes by `Bryan Lawrence <https://github.com/bnlawrence>`_ in https://github.com/NCAS-CMS/pyfive/pull/287
+
+**Other changes**
+
+* add GHA for full testing of pyfive conda package by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/272
+
+Version 1.1.1
+-------------
+
+**2026-02-23**
+
+This is a bugfix release:
+
+* (main bugfix) extract filename from pyfive S3 Dataset correctly by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/197
+* add DOI badge in README by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/194
+* add JOSS paper badge in README by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/196
+
+Version 1.1.0
+-------------
+
+**2026-02-10**
+
+**Highlights**
+
+* Add support for pre-commit with mypy and Ruff and start adding type hints by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/173
+* Timing + Optimisations + Minor fixes by `Bryan Lawrence <https://github.com/bnlawrence>`_ in https://github.com/NCAS-CMS/pyfive/pull/191
 * Add ``__orthogonal_indexing__`` flag by `David Hassell <https://github.com/davidhassell>`_ in https://github.com/NCAS-CMS/pyfive/issue/171
 * Allow negative slices when indexing chunked data by `David Hassell <https://github.com/davidhassell>`_ in https://github.com/NCAS-CMS/pyfive/pull/170
+
+**Other Changes**
+
+* [JOSS REVIEW PR] Harmonize depenedncies from environment.yml and pyproject.toml by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/174
+* pep639 license by @valeriupredoi in https://github.com/NCAS-CMS/pyfive/pull/180
+* add CONTRIBUTING.md file (and contributing guidelines, of course) by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/181
+* Documentation consistency fixes by `Trevor James Smith <https://github.com/Zeitsperre>`_ in https://github.com/NCAS-CMS/pyfive/pull/175
+* Overhaul `.gitignore` file by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/179
+* add link to Pyfive GitHub repository on doc landing page by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/185
+* Skip tests if ceda-jasmin s3 storage is offline by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/187
+* [pre-commit.ci] pre-commit autoupdate by ``@pre-commit-ci[bot]`` in https://github.com/NCAS-CMS/pyfive/pull/188
+* Replace python-lzf with python-neo-lzf by `Valeriu Predoi <https://github.com/valeriupredoi>`_ in https://github.com/NCAS-CMS/pyfive/pull/189
 
 Version 1.0.1
 -------------

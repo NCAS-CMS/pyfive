@@ -4,19 +4,26 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from collections.abc import Mapping, Sequence
+from abc import ABC
 import os
+import warnings
 import posixpath
 import warnings
-
+import logging
 import numpy as np
-
-from typing import Any, BinaryIO
-from typing_extensions import Self  # Python 3.10-compat
+from typing import Any, BinaryIO, cast
 from pyfive.core import Reference
+from pyfive.core import InvalidHDF5File
 from pyfive.dataobjects import DataObjects, DatasetID
-from pyfive.misc_low_level import SuperBlock
+from pyfive.misc_low_level import FORMAT_SIGNATURE, SuperBlock
 from pyfive.h5py import Datatype
+from pyfive.layout import check_datasets
 from pyfive.p5t import P5VlenStringType, P5ReferenceType, P5SequenceType
+from pyfive.utilities import HDF5OffsetWrapper, MetadataBufferingWrapper
+
+logger = logging.getLogger(__name__)
+
+FileHandle = BinaryIO | MetadataBufferingWrapper | HDF5OffsetWrapper
 
 
 class Group(Mapping):
@@ -36,7 +43,14 @@ class Group(Mapping):
 
     """
 
-    def __init__(self, name: str, dataobjects: DataObjects, parent: "Group") -> None:
+    def __init__(
+        self,
+        name: str,
+        dataobjects: DataObjects,
+        parent: "Group",
+        max_request_block: int | None = None,
+        batch_request_size: int | None = None,
+    ) -> None:
         """initalize."""
 
         self.parent = parent
@@ -46,6 +60,9 @@ class Group(Mapping):
         self._links = dataobjects.get_links()
         self._dataobjects = dataobjects
         self._attrs = None  # cached property
+
+        self._max_request_block = max_request_block
+        self._batch_request_size = batch_request_size
 
     def __repr__(self):
         return '<HDF5 group "%s" (%d members)>' % (self.name, len(self))
@@ -126,11 +143,24 @@ class Group(Mapping):
             except KeyError:
                 return None
 
-        dataobjs = DataObjects(self.file._fh, link_target)
+        logger.info(
+            f"[pyfive] Accessing object '{obj_name}' with link target {link_target} (lazy access: {noindex})"
+        )
+        dataobjs = self.file._get_dataobjects(link_target)
         if dataobjs.is_dataset:
             if additional_obj != ".":
                 raise KeyError("%s is a dataset, not a group" % (obj_name))
-            return Dataset(obj_name, DatasetID(dataobjs, noindex=noindex), self)
+            return Dataset(
+                obj_name,
+                DatasetID(
+                    dataobjs,
+                    noindex=noindex,
+                    max_request_block=self._max_request_block,
+                    batch_request_size=self._batch_request_size,
+                    global_heaps=dataobjs._global_heaps,
+                ),
+                self,
+            )
 
         try:
             # if true, this may well raise a NotImplementedError, if so, we need
@@ -150,6 +180,17 @@ class Group(Mapping):
     def __iter__(self):
         for k in self._links.keys():
             yield k
+
+    def _lazy_datasets(self) -> list:
+        """List of (path, dataset) for every dataset below this group, without reading any chunk index."""
+        found: list = []
+
+        def collect(name, obj):
+            if isinstance(obj, Dataset):
+                found.append((obj.name, obj))
+
+        self.visititems(collect, noindex=True)
+        return found
 
     def visit(self, func: Callable) -> object:
         """
@@ -193,6 +234,8 @@ class Group(Mapping):
         else:
             get_obj = self.__getitem__
 
+        seen = {id(self._dataobjects)}  # guards against link cycles
+
         # Initialize queue using the correct getter
         queue = deque(get_obj(k) for k in self._links.keys())
 
@@ -203,7 +246,17 @@ class Group(Mapping):
             if ret is not None:
                 return ret
             if isinstance(obj, Group):
-                queue.extend(obj.values())
+                key = id(
+                    obj._dataobjects
+                )  # cached per file, so the same group has the same key
+                if key in seen:
+                    continue
+                seen.add(key)
+                # Mapping.values() would build chunk indexes even when noindex is set
+                if noindex:
+                    queue.extend(obj.get_lazy_view(k) for k in obj)
+                else:
+                    queue.extend(obj.values())
         return None
 
     @property
@@ -230,6 +283,17 @@ class File(Group):
     filename : str or file-like
         Name of file (string or unicode) or file like object which has read
         and seek methods which behaved like a Python file object.
+    mode : str
+        File open mode (default: "r", read-only).
+    metadata_buffer_size : int
+        Size of metadata buffer for S3/remote files in MiB (default: 1MiB).
+        Larger values reduce network calls but use more memory.
+        (This is a pyfive extension for optimizing remote file access, ignored for local files.)
+    decode_strings : bool (default False)
+        If False, variable-length strings are returned as bytes like h5py.
+        If True, variable-length strings in dataset data, fill values, and
+        attributes are decoded to Python str objects.
+        (This is a pyfive extension for user convenience.)
 
     Attributes
     ----------
@@ -238,60 +302,127 @@ class File(Group):
     mode : str
         String indicating that the file is open readonly ("r").
     userblock_size : int
-        Size of the user block in bytes (currently always 0).
+        Size of the user block in bytes before the HDF5 superblock.
 
     """
 
-    def __init__(self, filename: str | BinaryIO, mode: str = "r") -> None:
+    def __init__(
+        self,
+        filename: str | FileHandle,
+        mode: str = "r",
+        metadata_buffer_size: int = 1,
+        decode_strings: bool = False,
+        **kwargs,
+    ) -> None:
         """initalize."""
+
         if mode != "r":
             raise NotImplementedError(
                 "pyfive only provides support for reading and treats all reads as binary"
             )
         self._close = False
+        self.decode_strings = decode_strings
         if hasattr(filename, "read"):
             if not hasattr(filename, "seek"):
                 raise ValueError("File like object must have a seek method")
-            self._fh = filename
+            fh = cast(BinaryIO, filename)
             self.filename = getattr(filename, "name", "None")
         else:
-            self._fh = open(filename, "rb")
+            fh = open(filename, "rb")
             self._close = True
             self.filename = filename
-        self._superblock = SuperBlock(self._fh, 0)
+
+        # Wrap S3 file handles with metadata buffering to reduce network calls
+        self._fh: FileHandle
+        if isinstance(fh, MetadataBufferingWrapper):
+            # Already wrapped
+            self._fh = fh
+        elif type(fh).__name__ == "S3File" or hasattr(fh, "fs"):
+            # fsspec file handle - wrap with buffering
+            # We check for the S3File type by name to avoid a hard dependency on s3fs,
+            # but also check for an 'fs' attribute which is common in s3fs file-like objects.
+            # This may yet be too broad, but it is unlikely to cause issues for non-S3 files.
+            logger.info(
+                "[pyfive] Detected remote file, enabling metadata buffering (%d MB)",
+                metadata_buffer_size,
+            )
+            self._fh = MetadataBufferingWrapper(fh, buffer_size=metadata_buffer_size)
+        else:
+            # Local file or other
+            # NOTE mypy detects incompatible types:
+            # str | BytesIO = MetadataBufferingWrapper
+            self._fh = fh
+
+        superblock_offset = self._find_superblock_offset(self._fh)
+        initial_superblock = SuperBlock(self._fh, superblock_offset)
+        base_address = initial_superblock._contents["base_address"]
+        if base_address:
+            self._fh = HDF5OffsetWrapper(self._fh, base_address)
+            logical_superblock_offset = superblock_offset - base_address
+        else:
+            logical_superblock_offset = superblock_offset
+        self._superblock = SuperBlock(self._fh, logical_superblock_offset)
+        self._dataobjects_cache: dict = {}
+        self._global_heaps: dict = {}
         offset = self._superblock.offset_to_dataobjects
-        dataobjects = DataObjects(self._fh, offset)
+        dataobjects = self._get_dataobjects(offset)
 
         self.file = self
         self.mode = "r"
-        self.userblock_size = 0
-        super(File, self).__init__("/", dataobjects, self)
+        self.userblock_size = base_address
+        super(File, self).__init__("/", dataobjects, self, **kwargs)
+
+    @staticmethod
+    def _find_superblock_offset(fh: FileHandle) -> int:
+        """Locate the HDF5 signature at the standard superblock offsets."""
+        original_offset = fh.tell()
+        try:
+            fh.seek(0, os.SEEK_END)
+            file_size = fh.tell()
+            offset = 0
+
+            while offset + len(FORMAT_SIGNATURE) <= file_size:
+                fh.seek(offset)
+                if fh.read(len(FORMAT_SIGNATURE)) == FORMAT_SIGNATURE:
+                    return offset
+                offset = 512 if offset == 0 else offset * 2
+
+            # Not an HDF5 file - check if it's a classic NetCDF3 file instead,
+            # so we can raise a more specific/useful error.
+            fh.seek(0)
+            magic = fh.read(4)
+            if magic[:3] == b"CDF" and magic[3:4] in (b"\x01", b"\x02", b"\x05"):
+                raise InvalidHDF5File("NetCDF3 files are not supported")
+        finally:
+            fh.seek(original_offset)
+
+        raise InvalidHDF5File("Unable to locate HDF5 file signature")
 
     @property
     def consolidated_metadata(self) -> bool:
         """Returns True if all B-tree nodes for chunked datasets are located before the first chunk in the file."""
-        is_consolidated = True
-        f = self
-
-        # for all chunked datasets, check if all btree nodes are located before any dataset chunk
-        max_btree, min_chunk = None, None
-        for ds in f:
-            if isinstance(f[ds], Dataset):
-                if f[ds].id.layout_class == 2:
-                    if max_btree is None or f[ds].id.btree_range[1] > max_btree:
-                        max_btree = f[ds].id.btree_range[1]
-                    if min_chunk is None or f[ds].id.first_chunk < min_chunk:
-                        min_chunk = f[ds].id.first_chunk
-
-        if max_btree is not None and min_chunk is not None:
-            is_consolidated = max_btree < min_chunk
-
-        return is_consolidated
+        return not check_datasets(
+            self._lazy_datasets(), self.filename
+        ).fragmented_metadata
 
     def __repr__(self) -> str:
         return '<HDF5 file "%s" (mode r)>' % (os.path.basename(self.filename))
 
-    def _get_object_by_address(self, obj_addr: BinaryIO) -> Self | Any | None:  # type: ignore[return]
+    def _get_dataobjects(self, obj_addr):
+        """Return cached DataObjects for an object header address."""
+        cached = self._dataobjects_cache.get(obj_addr)
+        if cached is not None:
+            return cached
+        dataobjects = DataObjects(
+            self._fh,
+            obj_addr,
+            decode_strings=self.decode_strings,
+            global_heaps=self._global_heaps,
+        )
+        self._dataobjects_cache[obj_addr] = dataobjects
+        return dataobjects
+
+    def _get_object_by_address(self, obj_addr: BinaryIO) -> Any | Any | None:  # type: ignore[return]
         """Return the object pointed to by a given address."""
         if self._dataobjects.offset == obj_addr:
             return self
@@ -306,7 +437,7 @@ class File(Group):
                     # return instantiated object
                     return grp[name]
                 # descend only if it's a subgroup (need to instantiate minimally)
-                if DataObjects(self.file._fh, link_addr).is_group:
+                if self._get_dataobjects(link_addr).is_group:
                     queue.append((full_path, grp[name]))
 
     def close(self):
@@ -323,7 +454,7 @@ class File(Group):
         self.close()
 
 
-class Dataset(object):
+class Dataset(ABC):
     """
     A HDF5 Dataset containing an n-dimensional array and meta-data attributes.
 
@@ -366,6 +497,11 @@ class Dataset(object):
         Group instance containing this dataset.
 
     """
+
+    # Dataset is now an ABC to allow for the possibility of other dataset types, which
+    # may not support all of the same attributes or methods. Examples already include
+    # the ppfive Datastet class, which does not support accessing HDF5, but does
+    # support the same interface for accessing data and attributes in pp/fields files.
 
     def __init__(self, name: str, datasetid: DatasetID, parent: Group) -> None:
         """initalize."""
@@ -422,8 +558,8 @@ class Dataset(object):
         """Return the size of the first axis."""
         return self.shape[0]
 
-    def iter_chunks(self, *args):
-        return self.id.iter_chunks(args)
+    def iter_chunks(self, sel=()):
+        return self.id.iter_chunks(sel)
 
     @property
     def shape(self):
@@ -547,8 +683,8 @@ class DimensionManager(Sequence):
         if "DIMENSION_LABELS" in dset.attrs:
             dim_labels = dset.attrs["DIMENSION_LABELS"]
         self._dims = [
-            DimensionProxy(dset.file, label, refs)
-            for label, refs in zip(dim_labels, dim_list)
+            DimensionProxy(dset, dset.file, label, refs, axis)
+            for axis, (label, refs) in enumerate(zip(dim_labels, dim_list))
         ]
 
     def __len__(self):
@@ -561,7 +697,7 @@ class DimensionManager(Sequence):
 class DimensionProxy(Sequence):
     """Represents a HDF5 "dimension"."""
 
-    def __init__(self, dset_file, label, refs):
+    def __init__(self, dset, dset_file, label, refs, axis):
         try:
             # decode a byte string
             label = label.decode("utf-8")
@@ -569,15 +705,65 @@ class DimensionProxy(Sequence):
             # str doesn't have a decode method
             pass
 
+        self._dset = dset
         self.label = label
         self._refs = refs
         self._file = dset_file
+        self._axis = axis
 
     def __len__(self):
         return len(self._refs)
 
     def __getitem__(self, x):
-        return self._file[self._refs[x]]
+        dscale = self._file[self._refs[x]]
+        dscale_shape = dscale.shape
+        dset_shape = self._dset.shape
+
+        # If a dimension scale size does not match this dataset axis size,
+        # present an alias (for example time_counter_1) to expose corruption.
+        if dscale_shape and self._axis < len(dset_shape):
+            axis_size = dset_shape[self._axis]
+            scale_size = dscale_shape[0]
+            if axis_size != scale_size:
+                alias_name = _append_dimension_suffix(dscale.name, scale_size)
+                warnings.warn(
+                    (
+                        f"Dimension scale '{os.path.basename(dscale.name)}' has size {scale_size}, "
+                        f"but dataset '{os.path.basename(self._dset.name)}' axis {self._axis} "
+                        f"has size {axis_size}. Using alias '{os.path.basename(alias_name)}'."
+                    ),
+                    UserWarning,
+                    stacklevel=2,
+                )
+                return _AliasedDimensionScale(dscale, alias_name)
+
+        return dscale
+
+
+def _append_dimension_suffix(path, suffix):
+    """Append a suffix to the final component of an HDF5 path."""
+    if "/" in path:
+        prefix, base = path.rsplit("/", 1)
+        return f"{prefix}/{base}_{suffix}"
+    return f"{path}_{suffix}"
+
+
+class _AliasedDimensionScale:
+    """Proxy around a dimension scale dataset with an aliased name."""
+
+    def __init__(self, dset, alias_name):
+        self._dset = dset
+        self.name = alias_name
+
+    def __repr__(self):
+        info = (os.path.basename(self.name), self.shape, self.dtype)
+        return '<HDF5 dataset "%s": shape %s, type "%s">' % info
+
+    def __getitem__(self, args):
+        return self._dset[args]
+
+    def __getattr__(self, attr):
+        return getattr(self._dset, attr)
 
 
 class AstypeContext(object):

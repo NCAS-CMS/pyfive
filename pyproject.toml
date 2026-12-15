@@ -22,11 +22,11 @@ classifiers = [
     "Natural Language :: English",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
     "Topic :: Scientific/Engineering :: Physics",
@@ -37,15 +37,19 @@ dynamic = [
 ]
 dependencies = [
     "numpy>=2",
+    "numcodecs>=0.16.5",
+    "fsspec",
+    "typing-extensions",
 ]
 description = "A pure python HDF5 reader"
 license = "BSD-3-Clause"
 license-files = ["LICENSE.txt"]
 name = "pyfive"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [project.scripts]
 p5dump = "pyfive.p5dump:main"
+p5check = "pyfive.p5check:main"
 
 [project.optional-dependencies]
 test = [
@@ -55,14 +59,14 @@ test = [
     "h5netcdf",
     "h5py",
     "moto",
-    "netCDF4!=1.7.4",  # github.com/Unidata/netcdf4-python/issues/1464
+    "netCDF4>=1.7.5",
     "pre-commit",  # with ruff and mypy
     "pytest",
     "pytest-cov",
     "pytest-html",
     "pytest-rerunfailures",
     "pytest-xdist",
-    "python-lzf",
+    "python-neo-lzf",  # pypi.org/project/python-neo-lzf/
     "s3fs>=2025.9.0",  # v-mismatch with boto3 results in ancient s3fs
 ]
 

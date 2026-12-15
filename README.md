@@ -1,5 +1,7 @@
 [![Maintenance](https://img.shields.io/badge/Maintained%3F-yes-green.svg)](https://GitHub.com/Naereen/StrapDown.js/graphs/commit-activity)
 [![made-with-python](https://img.shields.io/badge/Made%20with-Python-1f425f.svg)](https://www.python.org/)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.18599472.svg)](https://doi.org/10.5281/zenodo.18599472)
+[![JOSS paper](https://joss.theoj.org/papers/10.21105/joss.09688/status.svg)](https://joss.theoj.org/papers/10.21105/joss.09688)
 [![Documentation Status](https://app.readthedocs.org/projects/pyfive/badge/?version=latest)](https://pyfive.readthedocs.io/en/latest/?badge=latest)
 [![Test](https://github.com/NCAS-CMS/pyfive/actions/workflows/pytest.yml/badge.svg)](https://github.com/NCAS-CMS/pyfive/actions/workflows/pytest.yml)
 [![codecov](https://codecov.io/gh/NCAS-CMS/pyfive/graph/badge.svg?token=3In5JuzeGK)](https://codecov.io/gh/NCAS-CMS/pyfive)
@@ -12,8 +14,8 @@
 pyfive : A pure Python HDF5 file reader
 =======================================
 
-``pyfive`` is an open source library for reading HDF5 files written using
-pure Python (no C extensions). The package is still in development and not all
+``pyfive`` is an open source library for reading HDF5 files written in Python,
+using NumPy and numcodecs without the HDF5 C library. The package is still in development and not all
 features of HDF5 files are supported.
 
 ``pyfive`` aims to support the same API as [`h5py`](https://github.com/h5py/h5py) for reading files.
@@ -24,10 +26,12 @@ Writing HDF5 output is not a goal of ``pyfive`` and portions of the API which ap
 Dependencies
 ============
 
-``pyfive`` is tested against Python versions 3.10 to 3.14.
+``pyfive`` is tested against Python versions 3.11 to 3.15 (inclusive).
 It may also work with other Python versions.
 
-The only dependencies to run the software besides Python is ``numpy``.
+Runtime dependencies are ``numpy``, ``numcodecs``, ``fsspec`` and
+``typing-extensions``. Fletcher32 checksum verification uses numcodecs' native
+implementation; pyfive itself does not require the HDF5 C library.
 
 Install
 =======

@@ -1,13 +1,16 @@
 """HDF5 B-Trees and contents."""
 
-from collections import OrderedDict
 import struct
 import zlib
 
-import numpy as np
+from numcodecs import Fletcher32
 
 from .core import _unpack_struct_from_file
 from .core import _unpack_struct_from
+from .core import _unpack_integer
+
+
+_FLETCHER32_CODEC = Fletcher32()
 
 
 class AbstractBTree(object):
@@ -66,7 +69,7 @@ class BTreeV1(AbstractBTree):
     """
 
     # III.A.1. Disk Format: Level 1A1 - Version 1 B-trees
-    B_LINK_NODE = OrderedDict(
+    B_LINK_NODE = dict(
         (
             ("signature", "4s"),
             ("node_type", "B"),
@@ -125,26 +128,121 @@ class BTreeV1RawDataChunks(BTreeV1):
     """
 
     NODE_TYPE = 1  # type: ignore[assignment]
+    _read_leaves = True
 
-    def __init__(self, fh, offset, dims):
-        """initalize."""
+    def __init__(self, fh, offset, dims, fetch_fn=None, read_leaves=True):
+        """initalize.
+
+        If ``read_leaves`` is False, only the root and internal nodes are read. The
+        leaf node addresses are available as ``leaf_addresses`` (and ``last_offset`` still
+        covers them), which is enough to locate the index without reading it
+        all; see ``sample_chunk_addresses``.
+        """
         self.dims = dims
+        self._fetch_fn = fetch_fn
+        self._read_leaves = read_leaves
+        self.leaf_addresses = []
         super().__init__(fh, offset)
+
+    def _read_children(self):
+        """Read children; fetch leaf nodes via fetch_fn when provided."""
+        if not self._read_leaves:
+            self._read_internal_nodes()
+            return
+        if self._fetch_fn is None:
+            super()._read_children()
+            return
+
+        # Leaf-level root node: already read in _read_root_node.
+        if self.depth == 0:
+            return
+
+        # Traverse internal levels sequentially; each level depends on the prior.
+        for node_level in range(self.depth, 0, -1):
+            for parent_node in self.all_nodes[node_level]:
+                for child_addr in parent_node["addresses"]:
+                    if node_level - 1 > 0:
+                        child_node = self._read_node(child_addr, node_level - 1)
+                        self._add_node(child_node)
+
+        # Collect leaf addresses from the lowest internal level.
+        leaf_addresses = []
+        for node in self.all_nodes.get(1, []):
+            leaf_addresses.extend(node["addresses"])
+
+        if not leaf_addresses:
+            return
+
+        # Leaf nodes can differ in entries_used, so fetch just headers first,
+        # then group addresses by exact node size.
+        header_size = struct.calcsize("<" + "".join(self.B_LINK_NODE.values()))
+        header_buffers = self._fetch_fn(leaf_addresses, header_size)
+
+        size_to_addresses = dict()
+        entry_size = 8 + self.dims * 8 + 8
+        for addr, header in zip(leaf_addresses, header_buffers):
+            entries_used = struct.unpack_from("<H", header, 6)[0]
+            node_size = header_size + entries_used * entry_size
+            size_to_addresses.setdefault(node_size, []).append(addr)
+
+        for node_size, addresses in size_to_addresses.items():
+            raw_buffers = self._fetch_fn(addresses, node_size)
+            for addr, raw in zip(addresses, raw_buffers):
+                node = self._parse_node_from_buffer(raw, addr, node_level=0)
+                self._add_node(node)
+
+    def _read_internal_nodes(self):
+        """Read every level above the leaves, and record (but do not read) the leaves."""
+        if self.depth == 0:
+            self.leaf_addresses = [self.offset]
+            return
+        for node_level in range(self.depth, 1, -1):
+            for parent_node in self.all_nodes[node_level]:
+                for child_addr in parent_node["addresses"]:
+                    self._add_node(self._read_node(child_addr, node_level - 1))
+        for node in self.all_nodes[1]:
+            self.leaf_addresses.extend(node["addresses"])
+        if self.leaf_addresses:
+            self.last_offset = max(self.last_offset, max(self.leaf_addresses))
+
+    def sample_chunk_addresses(self):
+        """
+        The data addresses of the chunks listed in the first and last leaf nodes (after
+        ``read_leaves=False``), at the cost of reading just those two nodes.
+        """
+        addresses = []
+        for leaf in dict.fromkeys(self.leaf_addresses[:1] + self.leaf_addresses[-1:]):
+            addresses.extend(self._read_node(leaf, 0)["addresses"])
+        return addresses
 
     def _read_node(self, offset, node_level):
         """Return a single node in the b-tree located at a give offset."""
         node = self._read_node_header(offset, node_level)
+
         keys = []
         addresses = []
-        for _ in range(node["entries_used"]):
-            chunk_size, filter_mask = struct.unpack("<II", self.fh.read(8))
-            fmt = "<" + "Q" * self.dims
-            fmt_size = struct.calcsize(fmt)
-            chunk_offset = struct.unpack(fmt, self.fh.read(fmt_size))
-            chunk_address = struct.unpack("<Q", self.fh.read(8))[0]
+        n_entries = node["entries_used"]
+        entry_size = 8 + self.dims * 8 + 8
+        read_size = n_entries * entry_size
+        node_data = self.fh.read(read_size)
+        mem_view = memoryview(node_data)
+        offset_fmt = f"<{self.dims}Q"
+        offset_size = self.dims * 8
+
+        pos = 0
+        for _ in range(n_entries):
+            # chunk_size, filter_mask
+            chunk_size, filter_mask = struct.unpack_from("<II", mem_view, pos)
+            pos += 8
+            # chunk_offset dims × uint64
+            chunk_offset = struct.unpack_from(offset_fmt, mem_view, pos)
+            pos += offset_size
+            # address
+            (chunk_address,) = struct.unpack_from("<Q", mem_view, pos)
+            pos += 8
 
             keys.append(
-                OrderedDict(
+                dict(
                     (
                         ("chunk_size", chunk_size),
                         ("filter_mask", filter_mask),
@@ -158,14 +256,64 @@ class BTreeV1RawDataChunks(BTreeV1):
         self.last_offset = max(offset, self.last_offset)
         return node
 
+    def _leaf_node_size(self):
+        """Compute the byte size of a leaf node by peeking at the first one."""
+        header_size = struct.calcsize("<" + "".join(self.B_LINK_NODE.values()))
+        entry_size = 8 + 8 * self.dims + 8
+
+        first_leaf_addr = self.all_nodes[1][0]["addresses"][0]
+        self.fh.seek(first_leaf_addr)
+        header_bytes = self.fh.read(header_size)
+        entries_used = struct.unpack_from("<H", header_bytes, 6)[0]
+        return header_size + entries_used * entry_size
+
+    def _parse_node_from_buffer(self, raw, addr, node_level):
+        """Parse a raw-data-chunk b-tree node from an in-memory bytes buffer."""
+        node = _unpack_struct_from(self.B_LINK_NODE, raw)
+        assert node["signature"] == b"TREE"
+        assert node["node_type"] == self.NODE_TYPE
+        assert node["node_level"] == node_level
+
+        keys = []
+        addresses = []
+        mv = memoryview(raw)
+        offset_fmt = f"<{self.dims}Q"
+        offset_fmt_size = self.dims * 8
+        cursor = struct.calcsize("<" + "".join(self.B_LINK_NODE.values()))
+
+        for _ in range(node["entries_used"]):
+            chunk_size, filter_mask = struct.unpack_from("<II", mv, cursor)
+            cursor += 8
+            chunk_offset = struct.unpack_from(offset_fmt, mv, cursor)
+            cursor += offset_fmt_size
+            chunk_address = struct.unpack_from("<Q", mv, cursor)[0]
+            cursor += 8
+
+            keys.append(
+                dict(
+                    (
+                        ("chunk_size", chunk_size),
+                        ("filter_mask", filter_mask),
+                        ("chunk_offset", chunk_offset),
+                    )
+                )
+            )
+            addresses.append(chunk_address)
+
+        node["keys"] = keys
+        node["addresses"] = addresses
+        self.last_offset = max(addr, self.last_offset)
+        return node
+
     @classmethod
     def _filter_chunk(cls, chunk_buffer, filter_mask, filter_pipeline, itemsize):
         """Apply decompression filters to a chunk of data."""
         num_filters = len(filter_pipeline)
-        for i, pipeline_entry in enumerate(filter_pipeline[::-1]):
-            # A filter is skipped is the bit corresponding to its index in the
-            # pipeline is set in filter_mask
-            filter_index = num_filters - i - 1  # 0 to num_filters - 1
+        for filter_index in range(num_filters - 1, -1, -1):
+            pipeline_entry = filter_pipeline[filter_index]
+
+            # A filter is skipped if the bit corresponding to its index in the
+            # pipeline is set in filter_mask.
             if filter_mask & (1 << filter_index):
                 continue
 
@@ -174,13 +322,21 @@ class BTreeV1RawDataChunks(BTreeV1):
                 chunk_buffer = zlib.decompress(chunk_buffer)
             elif filter_id == SHUFFLE_FILTER:
                 buffer_size = len(chunk_buffer)
-                unshuffled_buffer = bytearray(buffer_size)
-                step = buffer_size // itemsize
+                # The HDF5 shuffle filter only operates on the largest prefix
+                # of the buffer that is an exact multiple of itemsize; any
+                # trailing remainder bytes (e.g. from a filter applied before
+                # shuffle in the pipeline, such as fletcher32) are left
+                # unshuffled and simply copied through unchanged.
+                remainder = buffer_size % itemsize
+                main_size = buffer_size - remainder
+                tail = chunk_buffer[main_size:]
+                unshuffled_buffer = bytearray(main_size)
+                step = main_size // itemsize
                 for j in range(itemsize):
                     start = j * step
                     end = (j + 1) * step
                     unshuffled_buffer[j::itemsize] = chunk_buffer[start:end]
-                chunk_buffer = unshuffled_buffer
+                chunk_buffer = bytes(unshuffled_buffer) + tail
             elif filter_id == FLETCH32_FILTER:
                 cls._verify_fletcher32(chunk_buffer)
                 # strip off 4-byte checksum from end of buffer
@@ -190,7 +346,8 @@ class BTreeV1RawDataChunks(BTreeV1):
                     import lzf
                 except ImportError as e:
                     raise ModuleNotFoundError(
-                        "LZF codec requires optional package 'python-lzf'."
+                        "LZF codec requires optional package 'python-neo-lzf'."
+                        "Could be installed from conda-forge or PyPI."
                     ) from e
                 uncompressed_len = struct.unpack(">H", chunk_buffer[:2])[0]
                 chunk_buffer = lzf.decompress(chunk_buffer, uncompressed_len)
@@ -203,21 +360,18 @@ class BTreeV1RawDataChunks(BTreeV1):
     @staticmethod
     def _verify_fletcher32(chunk_buffer):
         """Verify a chunk with a fletcher32 checksum."""
-        # calculate checksums
-        if len(chunk_buffer) % 2:
-            arr = np.frombuffer(chunk_buffer[:-4] + b"\x00", "<u2")
-        else:
-            arr = np.frombuffer(chunk_buffer[:-4], "<u2")
-        sum1 = sum2 = np.uint32(0)
-        for i in arr:
-            sum1 = (sum1 + i) % 65535
-            sum2 = (sum2 + sum1) % 65535
-
-        # extract stored checksums
-        ref_sum1, ref_sum2 = np.frombuffer(chunk_buffer[-4:], ">u2")
-
-        # compare
-        if sum1 != ref_sum1 or sum2 != ref_sum2:
+        if len(chunk_buffer) < 4:
+            raise ValueError("fletcher32 checksum invalid")
+        # numcodecs cannot encode an empty payload; its checksum is zero.
+        checksum = (
+            _FLETCHER32_CODEC.encode(chunk_buffer[:-4])[-4:]
+            if len(chunk_buffer) > 4
+            else b"\x00\x00\x00\x00"
+        )
+        # Fletcher32 represents modulo-65535 zero as either 0 or 0xffff.
+        calculated = tuple(word % 65535 for word in struct.unpack(">HH", checksum))
+        stored = tuple(word % 65535 for word in struct.unpack(">HH", chunk_buffer[-4:]))
+        if calculated != stored:
             raise ValueError("fletcher32 checksum invalid")
         return True
 
@@ -228,7 +382,7 @@ class BTreeV2(AbstractBTree):
     """
 
     # III.A.2. Disk Format: Level 1A2 - Version 2 B-trees
-    B_TREE_HEADER = OrderedDict(
+    B_TREE_HEADER = dict(
         (
             ("signature", "4s"),
             ("version", "B"),
@@ -244,7 +398,7 @@ class BTreeV2(AbstractBTree):
         )
     )
 
-    B_LINK_NODE = OrderedDict(
+    B_LINK_NODE = dict(
         (
             ("signature", "4s"),
             ("version", "B"),
@@ -432,6 +586,48 @@ class BTreeV2AttrNames(BTreeV2):
         return _unpack_struct_from(V2_BTREE_NODE_TYPE_8_LAYOUT, record)
 
 
+class BTreeV2HugeObjectsIndirect(BTreeV2):
+    """
+    HDF5 version 2 B-Tree storing indirectly accessed, non-filtered huge objects.
+
+    Record layout (type 1):
+    - huge object address
+    - huge object length
+    - huge object ID (lookup key)
+    """
+
+    NODE_TYPE = 1  # type: ignore[assignment]
+
+    def __init__(self, fh, offset, sizeof_offsets, sizeof_lengths):
+        self._sizeof_offsets = sizeof_offsets
+        self._sizeof_lengths = sizeof_lengths
+        self.record_by_id = {}
+        super().__init__(fh, offset)
+
+    def _parse_record(self, record):
+        rec_offset = _unpack_integer(self._sizeof_offsets, record, 0)
+        rec_length = _unpack_integer(self._sizeof_lengths, record, self._sizeof_offsets)
+        rec_id = _unpack_integer(
+            self._sizeof_lengths,
+            record,
+            self._sizeof_offsets + self._sizeof_lengths,
+        )
+        return {"address": rec_offset, "length": rec_length, "id": rec_id}
+
+    def find(self, huge_object_id):
+        """Return the record matching a huge-object ID/key."""
+        # read the b-tree and cache.
+        if self.record_by_id == {}:
+            for record in self.iter_records():
+                self.record_by_id[record["id"]] = record
+        try:
+            return self.record_by_id[huge_object_id]
+        except KeyError as e:
+            raise KeyError(
+                f"Huge object ID not found in v2 B-tree: {huge_object_id}"
+            ) from e
+
+
 # IV.A.2.l The Data Storage - Filter Pipeline message
 RESERVED_FILTER = 0
 GZIP_DEFLATE_FILTER = 1
@@ -446,10 +642,10 @@ LZF_FILTER = 32000
 # Attribute message B-Tree node types
 # haven't tested type 8 yet, not sure how to get some.
 #
-V2_BTREE_NODE_TYPE_8_LAYOUT = OrderedDict(
+V2_BTREE_NODE_TYPE_8_LAYOUT = dict(
     (("heapid", "8s"), ("flags", "B"), ("creationorder", "I"), ("namehash", "I"))
 )
 
-V2_BTREE_NODE_TYPE_9_LAYOUT = OrderedDict(
+V2_BTREE_NODE_TYPE_9_LAYOUT = dict(
     (("heapid", "8s"), ("flags", "B"), ("creationorder", "I"))
 )

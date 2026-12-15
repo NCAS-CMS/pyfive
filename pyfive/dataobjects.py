@@ -7,6 +7,9 @@ import struct
 import warnings
 
 import numpy as np
+from time import time
+import logging
+import inspect
 
 from pyfive.datatype_msg import DatatypeMessage
 from pyfive.core import _padded_size, _structure_size
@@ -41,9 +44,12 @@ from pyfive.p5t import (
 )
 from pyfive.h5d import DatasetID
 from pyfive.h5py import Empty
+from pyfive.utilities import unwrap_file_handle
 
 # these constants happen to have the same value...
 UNLIMITED_SIZE = UNDEFINED_ADDRESS
+
+logger = logging.getLogger(__name__)
 
 
 class DataObjects(object):
@@ -51,8 +57,14 @@ class DataObjects(object):
     HDF5 DataObjects.
     """
 
-    def __init__(self, fh, offset, order="C"):
+    def __init__(self, fh, offset, order="C", decode_strings=False, global_heaps=None):
         """initalize."""
+        # Log file handle info for diagnostics
+        actual_fh = unwrap_file_handle(fh)
+        fh_id = id(actual_fh)
+        fh_type = type(actual_fh).__name__
+        is_s3 = hasattr(actual_fh, "fs") or "S3" in fh_type
+
         fh.seek(offset)
         version_hint = struct.unpack_from("<B", fh.read(1))[0]
         fh.seek(offset)
@@ -63,11 +75,19 @@ class DataObjects(object):
         else:
             raise InvalidHDF5File("unknown Data Object Header")
 
+        logger.debug(
+            "[pyfive] DataObjects init: fh_id=%s type=%s s3=%s offset=%d",
+            fh_id,
+            fh_type,
+            is_s3,
+            offset,
+        )
+
         self.fh = fh
         self.msgs = msgs
         self.msg_data = msg_data
         self.offset = offset
-        self._global_heaps = {}
+        self._global_heaps = {} if global_heaps is None else global_heaps
         self._header = header
 
         # cached attributes
@@ -76,7 +96,9 @@ class DataObjects(object):
         self._chunks = None
         self._chunk_dims = None
         self._chunk_address = None
+        self._cached_attributes = None  # Cache parsed attributes
         self.order = order
+        self.decode_strings = decode_strings
 
     @staticmethod
     def _parse_v1_objects(fh):
@@ -161,40 +183,99 @@ class DataObjects(object):
 
     def get_attributes(self):
         """Return a dictionary of all attributes."""
+        # Return cached attributes if available
+        if self._cached_attributes is not None:
+            logger.debug("[pyfive] Attribute cache hit for offset %d", self.offset)
+            return self._cached_attributes
+
+        t0 = time()
         attrs = {}
         attr_msgs = self.find_msg_type(ATTRIBUTE_MSG_TYPE)
+        offsets = []
         for msg in attr_msgs:
             offset = msg["offset_to_message"]
             name, value = self.unpack_attribute(offset)
             attrs[name] = value
+            offsets.append(offset)
         # Attributes may also be stored in objects reference in the
         # Attribute Info Message (0x0015, 21).
         # Assume we can have both types though I suspect this is not the case
+        attrs_log = f"({len(attrs)}"
         attr_info = self.find_msg_type(ATTRIBUTE_INFO_MSG_TYPE)
         if attr_info:
             more_attrs = self._get_attributes_from_attr_info(attrs, attr_info)
             attrs.update(more_attrs)
+            attrs_log += f"+{len(more_attrs)})"
+        else:
+            attrs_log += ")"
+        t1 = time() - t0
+        if logger.isEnabledFor(logging.DEBUG):
+            pyfive_stack = [f for f in inspect.stack() if "pyfive" in f.filename]
+            if len(pyfive_stack) > 1:
+                logger.debug(
+                    "[pyfive] stack: %s",
+                    " -> ".join(f"{f.function}" for f in pyfive_stack[1:]),
+                )
+        if offsets and logger.isEnabledFor(logging.INFO):
+            actual_fh = unwrap_file_handle(self.fh)
+            fh_id = id(actual_fh)
+            fh_type = type(actual_fh).__name__
+            logger.info(
+                "[pyfive] Obtained %d%s attributes from offset %d (fh_id=%s type=%s) in %.4fs",
+                len(attrs),
+                attrs_log,
+                offsets[0],
+                fh_id,
+                fh_type,
+                t1,
+            )
+
+        # Cache the parsed attributes for subsequent calls
+        self._cached_attributes = attrs
         return attrs
 
     def _get_attributes_from_attr_info(self, attrs, attr_info):
         # assume we only have one of these
         if len(attr_info) > 1:
             raise NotImplementedError("Multiple Attribute Info Messages not supported")
+
         offset = attr_info[0]["offset_to_message"]
-        data = _unpack_struct_from(ATTR_INFO_MESSAGE, self.msg_data, offset)
-        heap_address = data["fractal_heap_address"]
-        # I can't find any documentation on this, but at least some
-        # files seem to use this to indicate no attribute info.
+        buf = self.msg_data
+
+        # 1. Unpack Version (1B) and Flags (1B)
+        version, flags = struct.unpack_from("<BB", buf, offset)
+        curr_offset = offset + 2
+
+        # Bit 0: Maximum Creation Index present (2 bytes)
+        if flags & 1:
+            curr_offset += 2
+
+        # Fractal Heap Address (8B) and Name B-Tree Address (8B) are
+        # always present
+        heap_address, name_btree_address = struct.unpack_from("<QQ", buf, curr_offset)
+        curr_offset += 16
+
+        # Bit 1: Creation Order B-Tree Address may be present (8 bytes)
+        order_btree_address = None
+        if flags & 2:
+            order_btree_address = struct.unpack_from("<Q", buf, curr_offset)[0]
+
+        # Handle undefined fractal heap address (no attributes)
         if heap_address == UNDEFINED_ADDRESS:
             return {}
-        name_btree_address = data["name_btree_address"]
-        order_btree_address = data["creation_order_btree_address"]
+
+        t0 = time()
         heap = FractalHeap(self.fh, heap_address)
-        ordered = order_btree_address is not None
-        if ordered:
+        t1 = time() - t0
+        logger.debug(
+            f"Fractal heap {heap_address} loaded with {heap.nobjects} objects in {t1:.4f}s"
+        )
+
+        if (order_btree_address is not None) and (flags & 2):
             btree = BTreeV2AttrCreationOrder(self.fh, order_btree_address)
         else:
             btree = BTreeV2AttrNames(self.fh, name_btree_address)
+
         adict = dict()
         for record in btree.iter_records():
             data = heap.get_data(record["heapid"])
@@ -204,6 +285,7 @@ class DataObjects(object):
                 continue
             name, value = self._parse_attribute_msg(data, 0)
             adict[name] = value
+
         return adict
 
     def unpack_attribute(self, offset):
@@ -289,7 +371,10 @@ class DataObjects(object):
             for i in range(count):
                 if isinstance(ptype, P5StringType):
                     _, vlen_data = self._vlen_size_and_data(buf, offset)
-                    value[i] = vlen_data.decode("utf-8")
+                    if self.decode_strings and vlen_data is not None:
+                        value[i] = vlen_data.decode(ptype.encoding.lower())
+                    else:
+                        value[i] = vlen_data
                     offset += 16
                 elif isinstance(ptype, P5ReferenceType):
                     (address,) = struct.unpack_from("<Q", buf, offset=offset)
@@ -793,6 +878,11 @@ def determine_data_shape(buf, offset):
 # integers, unless otherwise noted in the description of a field. Additionally,
 # all metadata fields are stored in little-endian byte order.
 
+# Note that we have been uncovering issues where not all elements of the
+# message structure will be present, depending on the flags field in the message.
+# This means that when parsing these structures, one must often check the flags
+# before attempting to decode the subsequent fields.
+
 
 GLOBAL_HEAP_ID_SIZE = _structure_size(GLOBAL_HEAP_ID)
 
@@ -820,6 +910,7 @@ ATTR_MSG_HEADER_V3 = OrderedDict(
 )
 ATTR_MSG_HEADER_V3_SIZE = _structure_size(ATTR_MSG_HEADER_V3)
 
+
 ATTR_INFO_MESSAGE = OrderedDict(
     (
         ("version", "B"),
@@ -831,6 +922,15 @@ ATTR_INFO_MESSAGE = OrderedDict(
     )
 )
 
+ATTR_INFO_MESSAGE_NO_MCI = OrderedDict(
+    (
+        ("version", "B"),
+        ("flags", "B"),
+        ("fractal_heap_address", "Q"),
+        ("name_btree_address", "Q"),
+        ("creation_order_btree_address", "Q"),
+    )
+)
 
 # IV.A.1.a Version 1 Data Object Header Prefix
 OBJECT_HEADER_V1 = OrderedDict(

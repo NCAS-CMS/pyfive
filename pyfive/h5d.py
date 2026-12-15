@@ -1,4 +1,5 @@
 import numpy as np
+import fsspec.utils as futils
 from collections import namedtuple
 from operator import mul
 from pyfive.indexing import OrthogonalIndexer, ZarrArrayStub
@@ -12,16 +13,296 @@ from pyfive.misc_low_level import (
 )
 from pyfive.p5t import P5CompoundType, P5VlenStringType, P5ReferenceType, P5SequenceType
 from io import UnsupportedOperation
+from time import time
 
+import os
 import struct
 import logging
 from importlib.metadata import version
+from concurrent.futures import ThreadPoolExecutor
+
+logger = logging.getLogger(__name__)
 
 StoreInfo = namedtuple("StoreInfo", "chunk_offset filter_mask byte_offset size")
 ChunkIndex = namedtuple("ChunkIndex", "chunk_address chunk_dims")
 
 
-class DatasetID:
+class ChunkRead:
+    """
+    Mixin providing parallel and bulk chunk-reading strategies.
+
+    ``DatasetID`` inherits from this class so that the hot path in
+    ``_get_selection_via_chunks`` can dispatch to the best available I/O strategy:
+
+    * **Case A - fsspec ``cat_ranges``**: a single bulk request issued to the
+      filesystem; ideal for remote stores (S3, GCS, https,  …).
+    * **Case B - ``os.pread`` thread pool**: parallel POSIX reads sharing a
+      single file descriptor without seek contention.
+    * **Case C - serial fallback**: safe for in-memory buffers and any
+      custom file-like wrapper.
+    """
+
+    # ------------------------------------------------------------------ #
+    # Shared helpers                                                       #
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _cat_ranges_raise(fs, paths, starts, stops):
+        """Return cat_ranges buffers, raising any read exceptions immediately."""
+        try:
+            buffers = fs.cat_ranges(paths, starts, stops, on_error="raise")
+            # ideally now everything gets raised immediately on error,
+            # but some apparently fsspec backends don't respect on_error,
+            # either by not accepting it, or not properly honouring it.
+        except TypeError as e:
+            # we need to handle the case of not accepting it
+            msg = str(e)
+            if "on_error" in msg and "unexpected keyword" in msg:
+                buffers = fs.cat_ranges(paths, starts, stops)
+            else:
+                # could be something else, so re-raise
+                raise
+
+        # and handle the case of not honouring the on_error argument
+        for buffer in buffers:
+            if isinstance(buffer, Exception):
+                raise buffer
+
+        return buffers
+
+    def set_parallelism(
+        self, thread_count=0, cat_range_allowed=True, btree_parallel=False
+    ):
+        """
+        Configure chunk-read parallelism.
+
+        ``thread_count`` controls POSIX threaded reads via ``os.pread``:
+        - ``0`` disables threaded reads
+        - ``>0`` enables threaded reads with that many workers
+        - Default 4
+
+        ``cat_range_allowed`` enables fsspec bulk reads via ``cat_ranges``
+        for compatible non-posix file handles. Default True
+
+        ``btree_parallel`` enables parallel reads for b-tree nodes when building
+        the chunk index. Default False.
+
+        This is a ``pyfive`` API extension. It is recommended to enable it when working
+        with remote files, but it may not be suitable for local files. Hence defaults
+        are that cat_ranges is on (for remote files) and threads are off (for local files).
+
+        """
+        if thread_count is None:
+            thread_count = 0
+        thread_count = int(thread_count)
+        if thread_count < 0:
+            raise ValueError("thread_count must be >= 0")
+
+        self._thread_count = thread_count
+        self._cat_range_allowed = cat_range_allowed
+        self._btree_parallel = btree_parallel
+        logger.info(
+            "Parallelism: thread_count=%d, cat_range_allowed=%s, btree_parallel=%s",
+            self._thread_count,
+            self._cat_range_allowed,
+            self._btree_parallel,
+        )
+
+    def _get_required_chunks(self, indexer):
+        """
+        Walk *indexer* and return a list of
+        ``(chunk_coords, chunk_selection, out_selection, storeinfo)``
+        tuples for every chunk needed to satisfy the selection.
+        """
+        result = []
+        for chunk_coords, chunk_selection, out_selection in indexer:
+            chunk_coords = tuple(map(mul, chunk_coords, self.chunks))
+            storeinfo = self._index[chunk_coords]
+            result.append((chunk_coords, chunk_selection, out_selection, storeinfo))
+        return result
+
+    def _decode_chunk(self, chunk_buffer, filter_mask, dtype):
+        """
+        Apply the filter pipeline (if any) and return a shaped ndarray
+        """
+        if self.filter_pipeline is not None:
+            chunk_buffer = BTreeV1RawDataChunks._filter_chunk(
+                chunk_buffer,
+                filter_mask,
+                self.filter_pipeline,
+                self.dtype.itemsize,
+            )
+        return np.frombuffer(chunk_buffer, dtype=dtype).reshape(
+            self.chunks, order=self._order
+        )
+
+    def _select_chunks(
+        self,
+        indexer,
+        out,
+        dtype,
+        max_block: int | None = None,
+        batch_size: int | None = None,
+    ):
+        """
+        Collect required chunks and dispatch I/O to the best strategy.
+        Called by ``_get_selection_via_chunks`` in place of the serial loop.
+        """
+        chunks = self._get_required_chunks(indexer)
+        if not chunks:
+            return
+
+        # Case A: fsspec - bulk parallel fetch via cat_ranges
+        if not self.posix and self._cat_range_allowed:  # type: ignore[attr-defined]
+            fh = self._fh  # type: ignore[attr-defined]
+            actual_fh = getattr(fh, "fh", fh)  # support wrapped file-like objects
+            if hasattr(actual_fh, "fs") and hasattr(actual_fh.fs, "cat_ranges"):
+                logger.info(
+                    f"[pyfive] chunk read strategy: fsspec_cat_ranges ({len(chunks)} chunks)"
+                )
+                self._read_bulk_fsspec(
+                    fh, chunks, out, dtype, max_block=max_block, batch_size=batch_size
+                )
+                return
+
+        # Case B: POSIX - thread-parallel reads via os.pread
+        if self.posix and hasattr(os, "pread") and self._thread_count != 0:  # type: ignore[attr-defined]
+            logger.info(
+                "[pyfive] chunk read strategy: posix_pread_threads workers=%s (%d chunks)",
+                self._thread_count,
+                len(chunks),
+            )
+            self._read_parallel_threads(chunks, out, dtype)
+            return
+
+        # Case C: serial fallback
+        logger.info("[pyfive] chunk read strategy: serial  (%d chunks)", len(chunks))
+        self._read_serial(chunks, out, dtype)
+
+    # ------------------------------------------------------------------ #
+    # Strategy implementations                                             #
+    # ------------------------------------------------------------------ #
+
+    def _read_serial(self, chunks, out, dtype):
+        """
+        Read one chunk at a time (safe for any file-like object).
+        """
+        fh = self._fh
+        for _coords, chunk_sel, out_sel, storeinfo in chunks:
+            fh.seek(storeinfo.byte_offset)
+            chunk_buffer = fh.read(storeinfo.size)
+            out[out_sel] = self._decode_chunk(
+                chunk_buffer, storeinfo.filter_mask, dtype
+            )[chunk_sel]
+        if self.posix:
+            fh.close()
+
+    def _read_parallel_threads(self, chunks, out, dtype):
+        """
+        Thread-parallel read via ``os.pread``.
+
+        ``os.pread`` does not advance the file-position pointer, so all
+        worker threads share a single open file descriptor safely.
+        """
+        fh = open(self._filename, "rb")
+        fd = fh.fileno()
+
+        def _read_one(item):
+            _coords, chunk_sel, out_sel, storeinfo = item
+            return (
+                chunk_sel,
+                out_sel,
+                storeinfo.filter_mask,
+                os.pread(fd, storeinfo.size, storeinfo.byte_offset),
+            )
+
+        try:
+            with ThreadPoolExecutor(max_workers=self._thread_count) as executor:
+                results = list(executor.map(_read_one, chunks))
+        finally:
+            fh.close()
+
+        logger.info(
+            "pyfive thread pool read completed using %d threads", self._thread_count
+        )
+
+        for chunk_sel, out_sel, filter_mask, chunk_buffer in results:
+            out[out_sel] = self._decode_chunk(chunk_buffer, filter_mask, dtype)[
+                chunk_sel
+            ]
+
+    def _read_bulk_fsspec(
+        self,
+        fh,
+        chunks,
+        out,
+        dtype,
+        max_block: int | None = None,
+        batch_size: int | None = None,
+    ):
+        """
+        Bulk read via ``fsspec`` ``cat_ranges``.
+
+        Issues a single pipelined request for all required byte-ranges,
+        which on object stores typically translates to a small number of
+        HTTP range requests rather than one round-trip per chunk
+        (reaching through the MetadataBufferingWrapper).
+        """
+        actual_fh = getattr(fh, "fh", fh)  # support wrapped file-like objects
+        starts = [si.byte_offset for _, _, _, si in chunks]
+        stops = [si.byte_offset + si.size for _, _, _, si in chunks]
+
+        paths = [actual_fh.path] * len(chunks)
+        chunk_ranges = list(zip(paths, starts, stops))
+        if max_block is not None:
+            paths, starts, stops = futils.merge_offset_ranges(
+                paths, starts, stops, max_block=max_block
+            )
+
+        buffers = self._cat_ranges_raise(
+            actual_fh.fs,
+            paths,
+            starts,
+            stops,
+            # batch_size is only supported by some backends; keep the original
+            # request size in the per-call metadata if the backend accepts it.
+        )
+        if batch_size is not None:
+            try:
+                buffers = actual_fh.fs.cat_ranges(
+                    paths, starts, stops, batch_size=batch_size, on_error="raise"
+                )
+            except TypeError:
+                buffers = actual_fh.fs.cat_ranges(
+                    paths, starts, stops, batch_size=batch_size
+                )
+
+        chunk_buffers = []
+        for path, start, stop in chunk_ranges:
+            for merged_path, merged_start, merged_stop, buffer in zip(
+                paths, starts, stops, buffers
+            ):
+                if (
+                    path == merged_path
+                    and merged_start <= start
+                    and stop <= merged_stop
+                ):
+                    chunk_buffers.append(
+                        buffer[start - merged_start : stop - merged_start]
+                    )
+                    break
+            else:
+                raise RuntimeError("Merged range does not contain requested chunk")
+
+        for (_coords, chunk_sel, out_sel, storeinfo), chunk_buffer in zip(
+            chunks, chunk_buffers
+        ):
+            out[out_sel] = self._decode_chunk(
+                chunk_buffer, storeinfo.filter_mask, dtype
+            )[chunk_sel]
+
+
+class DatasetID(ChunkRead):
     """
     Implements an "HDF5 dataset identifier", which despite the name, actually
     represents the data of a dataset in a file, and not an identifier. It includes all
@@ -41,6 +322,9 @@ class DatasetID:
         dataobject: "DataObjects",  # type: ignore[name-defined]  # noqa: F821
         noindex: bool = False,
         pseudo_chunking_size_MB: int = 4,
+        max_request_block: int | None = None,
+        batch_request_size: int | None = None,
+        global_heaps: dict | None = None,
     ) -> None:
         """
         Instantiated with the ``pyfive`` ``datasetdataobject``, we copy and cache everything
@@ -64,6 +348,9 @@ class DatasetID:
 
         """
 
+        self._max_block = max_request_block
+        self._batch_size = batch_request_size
+
         self._order = dataobject.order
         fh = dataobject.fh
 
@@ -81,7 +368,12 @@ class DatasetID:
             except:
                 # maybe a remote https file opened as bytes?
                 # failing that, maybe a memory file, return as None
+                # or even a Pyfive Dataset instance
                 self._filename = getattr(fh, "full_name", "None")
+                if self._filename == "None":
+                    fh = getattr(fh, "fh", None)
+                    if fh is not None:
+                        self._filename = fh.path
         else:
             # Has a file descriptor => Posix
             self.posix = True
@@ -92,13 +384,12 @@ class DatasetID:
         self.shape = dataobject.shape
         self.rank = len(self.shape)
         self.chunks = dataobject.chunks
+        self._decode_strings = dataobject.decode_strings
+        self.set_parallelism()
 
-        # experimental code. We need to find out whether or not this
-        # is unnecessary duplication. At the moment it seems best for
-        # each variable to have it's own copy of those needed for
-        # data access. Though that's clearly not optimal if they include
-        # other data. To be determined.
-        self._global_heaps: dict = {}
+        # Share the per-file global-heap cache so all datasets/attrs that point into
+        # the same GCOL reuse the same parsed collection instead of re-reading it.
+        self._global_heaps: dict = {} if global_heaps is None else global_heaps
 
         self._msg_offset, self.layout_class, self.property_offset = (
             dataobject.get_id_storage_params()
@@ -112,8 +403,7 @@ class DatasetID:
         self._index = None
         self.__index_built = False
         self._index_params = None
-        # throws a flake8 wobbly for Python<3.10; match is Py3.10+ syntax
-        match self.layout_class:  # noqa
+        match self.layout_class:
             case 0:  # compact storage
                 self._data = self._get_compact_data(dataobject)
             case 1:  # contiguous storage
@@ -158,7 +448,7 @@ class DatasetID:
         if self.__chunk_init_check():
             return self._index[self._nthindex[index]]
         else:
-            return None
+            raise TypeError("Dataset is not chunked ")
 
     def get_chunk_info_by_coord(self, coordinate_index):
         """
@@ -185,7 +475,7 @@ class DatasetID:
         Additional arguments supported by ``h5py`` are not supported here.
         """
         if not self.__chunk_init_check():
-            return None
+            raise TypeError("Dataset is not chunked ")
         if chunk_position not in self._index:
             raise OSError("Chunk coordinates must lie on chunk boundaries")
         storeinfo = self._index[chunk_position]
@@ -193,9 +483,8 @@ class DatasetID:
 
     def get_data(self, args, fillvalue):
         """Called by the dataset getitem method"""
-        # throws a flake8 wobbly for Python<3.10; match is Py3.10+ syntax
         no_storage = False
-        match self.layout_class:  # noqa
+        match self.layout_class:
             case 0:  # compact storage
                 if self._data is None:
                     no_storage = True
@@ -373,15 +662,21 @@ class DatasetID:
             self._btree_end, self._btree_start = None, None
             return
 
-        logging.info(f"Building chunk index in pyfive {version('pyfive')}")
+        logger.info(
+            "[pyfive] Building chunk index (pyfive version=%s)",
+            version("pyfive"),
+        )
 
         # FIXME: How do we know it's a V1 B-tree?
         # There are potentially five different chunk indexing options according to
         # https://docs.hdfgroup.org/archive/support/HDF5/doc/H5.format.html#AppendixC
-
+        t0 = time()
         fh = self._fh
         chunk_btree = BTreeV1RawDataChunks(
-            fh, self._index_params.chunk_address, self._index_params.chunk_dims
+            fh,
+            self._index_params.chunk_address,
+            self._index_params.chunk_dims,
+            fetch_fn=self._make_btree_fetch_fn(),
         )
         if self.posix:
             fh.close()
@@ -401,7 +696,105 @@ class DatasetID:
         self._btree_start = chunk_btree.offset
         self._btree_end = chunk_btree.last_offset
 
+        t1 = time() - t0
+        if t1 < 1.0:
+            elapsed = f"{t1 * 1000:.0f}ms"
+        else:
+            elapsed = f"{t1:.1f}s"
+        logger.info(
+            "[pyfive] Chunk index built: btree range=%s; elapsed=%s",
+            (self._btree_start, self._btree_end),
+            elapsed,
+        )
+
         self.__index_built = True
+
+    def _scan_index(self):
+        """
+        Cheaply locate the chunk index without reading it all, for assessing file layout.
+
+        Reads only the internal b-tree nodes and two leaf nodes, rather than every leaf
+        as ``_build_index`` does. Returns ``(btree_start, btree_end, sampled_chunk)``
+        where ``sampled_chunk`` is the lowest chunk address seen in the first and last leaf
+        (so an upper bound on ``first_chunk``), or None if there is no chunk index to read.
+        """
+        if self._index_params is None:
+            raise RuntimeError("Attempt to scan index with no chunk index parameters")
+        if (
+            np.prod(self.shape) == 0
+            or self._index_params.chunk_address == UNDEFINED_ADDRESS
+        ):
+            return None
+        fh = self._fh
+        try:
+            tree = BTreeV1RawDataChunks(
+                fh,
+                self._index_params.chunk_address,
+                self._index_params.chunk_dims,
+                read_leaves=False,
+            )
+            addresses = tree.sample_chunk_addresses()
+        finally:
+            if self.posix:
+                fh.close()
+        if not addresses:
+            return None
+        return tree.offset, tree.last_offset, min(addresses)
+
+    def _make_btree_fetch_fn(self):
+        """
+        Return fetch_fn(addresses, size) for b-tree leaf reads, or None.
+        The default here is None (self._btree_parallel is None),
+        which means that b-tree nodes will be read serially via the file handle's read method.
+        """
+
+        if not self._btree_parallel:
+            return None
+
+        actual_fh = None
+        if not self.posix:
+            fh = self._fh
+            actual_fh = getattr(fh, "fh", fh)
+
+        # Case A: fsspec cat_ranges for remote file-like handles.
+        if self._cat_range_allowed:
+            fs = getattr(actual_fh, "fs", None)
+            path = getattr(actual_fh, "path", None)
+            if fs is not None and path is not None and hasattr(fs, "cat_ranges"):
+
+                def fetch_cat_ranges(addresses, size):
+                    stops = [addr + size for addr in addresses]
+                    return self._cat_ranges_raise(
+                        fs,
+                        [path] * len(addresses),
+                        addresses,
+                        stops,
+                    )
+
+                return fetch_cat_ranges
+
+        # Case B: POSIX thread pool with os.pread.
+        if self.posix and hasattr(os, "pread") and self._thread_count != 0:
+            filename = self._filename
+            thread_count = self._thread_count
+
+            def fetch_pread(addresses, size):
+                fh_local = open(filename, "rb")
+                fd = fh_local.fileno()
+                try:
+                    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+                        return list(
+                            executor.map(
+                                lambda addr: os.pread(fd, size, addr), addresses
+                            )
+                        )
+                finally:
+                    fh_local.close()
+
+            return fetch_pread
+
+        # Case C: serial fallback in BTreeV1RawDataChunks.
+        return None
 
     def _get_contiguous_data(self, args, fillvalue):
         if isinstance(self._ptype, P5ReferenceType):
@@ -432,6 +825,7 @@ class DatasetID:
                 self.shape,
                 self._ptype,
                 fillvalue,
+                self._decode_strings,
             )
             if self.posix:
                 fh.close()
@@ -643,37 +1037,35 @@ class DatasetID:
             index = self._index
             for chunk_coords, chunk_selection, out_selection in indexer:
                 chunk_coords = tuple(map(mul, chunk_coords, self.chunks))
+                valid_shape = tuple(
+                    min(chunk_size, size - start)
+                    for chunk_size, size, start in zip(
+                        chunk_shape, self.shape, chunk_coords
+                    )
+                )
                 chunk_data = get_vlen_string_data_from_chunk(
                     fh,
                     index[chunk_coords].byte_offset,
                     global_heaps,
                     chunk_shape,
                     self._ptype,
+                    self._decode_strings,
+                    valid_shape=valid_shape,
                 )
-                chunk_data = chunk_data.reshape(chunk_shape)
+                chunk_data = chunk_data.reshape(valid_shape)
                 out[out_selection] = chunk_data[chunk_selection]
 
             if self.posix:
                 fh.close()
 
         else:
-            for chunk_coords, chunk_selection, out_selection in indexer:
-                # map from chunk coordinate space to array space which
-                # is how hdf5 keeps the index
-                chunk_coords = tuple(map(mul, chunk_coords, self.chunks))
-                filter_mask, chunk_buffer = self.read_direct_chunk(chunk_coords)
-                if self.filter_pipeline is not None:
-                    # we are only using the class method here, future
-                    # filter pipelines may need their own function
-                    chunk_buffer = BTreeV1RawDataChunks._filter_chunk(
-                        chunk_buffer,
-                        filter_mask,
-                        self.filter_pipeline,
-                        self.dtype.itemsize,
-                    )
-                chunk_data = np.frombuffer(chunk_buffer, dtype=dtype)
-                chunk_data = chunk_data.reshape(self.chunks, order=self._order)
-                out[out_selection] = chunk_data[chunk_selection]
+            self._select_chunks(
+                indexer,
+                out,
+                dtype,
+                max_block=self._max_block,
+                batch_size=self._batch_size,
+            )
 
         if isinstance(self._ptype, P5ReferenceType):
             to_reference = np.vectorize(Reference)

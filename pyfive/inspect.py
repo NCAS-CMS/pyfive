@@ -1,6 +1,13 @@
 from pathlib import Path
 
+from numpy import dtype
 from pyfive import Dataset, Group, File
+
+from time import time
+
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def safe_print(*args, **kwargs):
@@ -25,6 +32,16 @@ def clean_types(dtype):
         return "char"
     else:
         return str(dtype)  # fallback
+
+
+def _next_available_dim_name(dim_name, alldims):
+    """Return a dimension name not already present in alldims."""
+    alt_count = 1
+    alt_name = f"_{dim_name}_{alt_count}"
+    while alt_name in alldims:
+        alt_count += 1
+        alt_name = f"_{dim_name}_{alt_count}"
+    return alt_name
 
 
 def collect_dimensions_from_root(root):
@@ -75,20 +92,37 @@ def gather_dimensions(obj, alldims, phonys, real_dimensions):
 
     for axis, size in enumerate(obj.shape):
         if obj.dims[axis]:  # real scale exists
-            edim = (obj.dims[axis][0].name.split("/")[-1], size)
+            dim_name = obj.dims[axis][0].name.split("/")[-1]
 
         elif size in real_dimensions.values():
             dim_name = next(name for name, sz in real_dimensions.items() if sz == size)
-            edim = (dim_name, size)
         else:
             # make or reuse a phony dimension name
             if size not in phonys:
                 phonys[size] = f"phony_dim_{len(phonys)}"
-            pname = phonys[size]
-            edim = (pname, size)
+            dim_name = phonys[size]
 
+        # Warn if dimension has size 0
+        if size == 0:
+            logger.warning(
+                f"Dimension '{dim_name}' has size 0 in variable '{oname}'. "
+                f"This may indicate a corrupt file."
+            )
+
+        if dim_name not in alldims:
+            alldims[dim_name] = size
+        elif alldims[dim_name] != size:
+            alt_name = _next_available_dim_name(dim_name, alldims)
+            logger.warning(
+                f"Variable '{oname}' has dimension '{dim_name}' with size {size}, "
+                f"but this dimension already exists with size {alldims[dim_name]}. "
+                f"Using alternative name '{alt_name}' for this variable."
+            )
+            dim_name = alt_name
+            alldims[dim_name] = size
+
+        edim = (dim_name, size)
         obj.__inspected_dims.append(edim)
-        alldims.add(edim)
 
     return obj, alldims, phonys
 
@@ -106,10 +140,13 @@ def dump_header(obj, indent, real_dimensions, special):
                     v = f'"{v}"'
                 safe_print(f"{indent}{dindent}{dindent}{name}:{k} = {v} ;")
 
-    dims = set()
+    dims = {}
     datasets = {}
     groups = {}
     phonys = {}
+    log_msgs = []
+
+    t0 = time()
 
     for name in obj:
         item = obj.get_lazy_view(name)
@@ -127,11 +164,18 @@ def dump_header(obj, indent, real_dimensions, special):
     if dims:
         safe_print(f"{indent}dimensions:")
     dindent = "        "
-    for d in dims:
-        safe_print(f"{indent}{dindent}{d[0]} = {d[1]};")
+    for name, size in dims.items():
+        safe_print(f"{indent}{dindent}{name} = {size};")
+
+    t1 = time() - t0
+    log_msgs.append(
+        f"[pyfive] Inspecting File '{obj.name}' and gathered dimensions in {t1:.4f}s"
+    )
 
     print(f"{indent}variables:")
     for name, ds in datasets.items():
+        tv0 = time()
+
         # Variable type
         dtype_str = clean_types(ds.dtype)
 
@@ -170,6 +214,13 @@ def dump_header(obj, indent, real_dimensions, special):
                     extras["_compression"] = ds.compression + f"({ds.compression_opts})"
             printattr(name, extras, [])
 
+        tv1 = time() - tv0
+        log_msgs.append(
+            f"[pyfive] Inspected variable '{name}' of type '{ds.dtype}' in {tv1:.4f}s"
+        )
+
+    t2 = time()
+
     if isinstance(obj, File):
         hstr = "// global "
     elif isinstance(obj, Group):
@@ -178,12 +229,21 @@ def dump_header(obj, indent, real_dimensions, special):
         safe_print(hstr + "attributes:")
         printattr("", obj.attrs, ["_NCProperties"])
 
+    t3 = time() - t2
+    log_msgs.append(
+        f"[pyfive] Inspected attributes of {hstr.strip('// ')} in {t3:.4f}s"
+    )
+
     if groups:
         for g, o in groups.items():
             safe_print(f"{indent}group: {g} " + "{")
             gindent = indent + " "
             dump_header(o, gindent, real_dimensions, special=special)
             safe_print(gindent + "}" + f" // group {g}")
+
+    log_msgs.append(f"[pyfive] dump header completed in {time() - t0:.4f}s")
+
+    return log_msgs
 
 
 def p5ncdump(file_path, special=False):
@@ -206,15 +266,24 @@ def p5ncdump(file_path, special=False):
     filename = Path(filename).name
 
     try:
+        t0 = time()
         with File(file_path) as f:
             # we assume all the netcdf 4 dimnnsions, if they exist, are in the root group
             real_dimensions = collect_dimensions_from_root(f)
+            t1 = time() - t0
+            logger.info(
+                f"[pyfive] Opened file and collected real dimensions from root group in {t1:.4f}s"
+            )
 
             # ok, go for it
             safe_print(f"File: {filename} " + "{")
             indent = ""
-            dump_header(f, indent, real_dimensions, special)
+            log_msgs = dump_header(f, indent, real_dimensions, special)
             safe_print("}")
+            t1 = time() - t0
+            for msg in log_msgs:
+                logger.info(msg)
+            logger.info(f"[pyfive] Completed ncdump of file '{filename}' in {t1:.4f}s")
 
     except NotImplementedError as e:
         if "unsupported superblock" in str(e):

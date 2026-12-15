@@ -26,13 +26,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: conda-incubator/setup-miniconda@v3
+      - uses: conda-incubator/setup-miniconda@v4.1.0
         with:
           activate-environment: pyfive
           environment-file: environment.yml
@@ -49,26 +49,22 @@ jobs:
         run: |
           pre-commit install
           pre-commit run -a
-      # we run pre-commit with ruff and mypy, so this is now redundant
-      # keeping it commented out for now, in case we ever need to come back using it
-      # - name: Lint with flake8
-      #   run: |
-      #     # stop the build if there are Python syntax errors or undefined names
-      #     flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-      #     # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
-      #     flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
       - name: Check environment contents
         run: |
           conda list
           pip list
-      - name: Test p5dump
+      - name: Test p5dump and p5check utils
         run: |
           which p5dump
+          which p5check
           p5dump tests/data/groups.hdf5
           p5dump tests/data/issue23_A.nc
+          p5check tests/data/groups.hdf5
+          p5check tests/data/issue23_A.nc
       - name: Test with pytest
         run: |
+          python -c "import pyfive"
           # pytest tries to split test_threadsafe_data_access.py
           # and that can not be run with eg pytest -n N
           pytest --cov --cov-branch --cov-report=xml
-      - uses: codecov/codecov-action@v5
+      - uses: codecov/codecov-action@v7.1.1
