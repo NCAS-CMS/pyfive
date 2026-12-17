@@ -382,7 +382,7 @@ class DatasetID(ChunkRead):
 
         self.filter_pipeline = dataobject.filter_pipeline
         self.shape = dataobject.shape
-        self.rank = len(self.shape)
+        self.rank = 0 if self.shape is None else len(self.shape)
         self.chunks = dataobject.chunks
         self._decode_strings = dataobject.decode_strings
         self.set_parallelism()

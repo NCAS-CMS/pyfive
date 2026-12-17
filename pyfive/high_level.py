@@ -16,7 +16,7 @@ from pyfive.core import Reference
 from pyfive.core import InvalidHDF5File
 from pyfive.dataobjects import DataObjects, DatasetID
 from pyfive.misc_low_level import FORMAT_SIGNATURE, SuperBlock
-from pyfive.h5py import Datatype
+from pyfive.h5py import Datatype, Empty
 from pyfive.layout import check_datasets
 from pyfive.p5t import P5VlenStringType, P5ReferenceType, P5SequenceType
 from pyfive.utilities import HDF5OffsetWrapper, MetadataBufferingWrapper
@@ -524,6 +524,12 @@ class Dataset(ABC):
         return '<HDF5 dataset "%s": shape %s, type "%s">' % info
 
     def __getitem__(self, args):
+        if self.id.shape is None:
+            # NULL dataspace: there is no data to read, matching h5py which
+            # returns an Empty for a full read and refuses a slice.
+            if args is Ellipsis or (isinstance(args, tuple) and not args):
+                return Empty(dtype=self.dtype)
+            raise ValueError("Empty datasets cannot be sliced")
         data = self.id.get_data(args, self.fillvalue)
         if self._astype is None:
             return data
@@ -574,7 +580,7 @@ class Dataset(ABC):
     @property
     def ndim(self):
         """number of dimensions."""
-        return len(self.shape)
+        return 0 if self.shape is None else len(self.shape)
 
     @property
     def dtype(self):
@@ -592,7 +598,7 @@ class Dataset(ABC):
     @property
     def size(self):
         """size attribute."""
-        return np.prod(self.shape)
+        return None if self.shape is None else np.prod(self.shape)
 
     @property
     def chunks(self):
