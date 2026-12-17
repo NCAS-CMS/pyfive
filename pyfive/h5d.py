@@ -117,7 +117,9 @@ class ChunkRead:
         result = []
         for chunk_coords, chunk_selection, out_selection in indexer:
             chunk_coords = tuple(map(mul, chunk_coords, self.chunks))
-            storeinfo = self._index[chunk_coords]
+            storeinfo = self._index.get(chunk_coords)
+            if storeinfo is None:
+                continue
             result.append((chunk_coords, chunk_selection, out_selection, storeinfo))
         return result
 
@@ -506,7 +508,7 @@ class DatasetID(ChunkRead):
                         return self._get_selection_via_chunks(())[args]
                     else:
                         # this is lazily reading only the chunks we need
-                        return self._get_selection_via_chunks(args)
+                        return self._get_selection_via_chunks(args, fillvalue)
 
         if no_storage:
             return np.full(self.shape, fillvalue, dtype=self.dtype)[args]
@@ -1004,7 +1006,7 @@ class DatasetID(ChunkRead):
 
         return out
 
-    def _get_selection_via_chunks(self, args):
+    def _get_selection_via_chunks(self, args, fillvalue=0):
         """Use the zarr orthogonal indexer to extract data for a specfic
         selection within the dataset array and in doing so, only load
         the relevant chunks.
@@ -1027,7 +1029,10 @@ class DatasetID(ChunkRead):
         array = ZarrArrayStub(self.shape, self.chunks)
         indexer = OrthogonalIndexer(args, array)
         out_shape = indexer.shape
-        out = np.empty(out_shape, dtype=dtype, order=self._order)
+        if isinstance(self._ptype, (P5ReferenceType, P5VlenStringType)):
+            out = np.empty(out_shape, dtype=dtype, order=self._order)
+        else:
+            out = np.full(out_shape, fillvalue, dtype=dtype, order=self._order)
 
         if isinstance(self._ptype, P5VlenStringType):
             fh = self._fh
