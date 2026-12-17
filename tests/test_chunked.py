@@ -75,3 +75,19 @@ def test_chunked_dataset_btreev2(name, data):
     with pyfive.File(DATASET_BTREEV2_HDF5_FILE) as hfile:
         dset1 = hfile["btreev2"]
         assert_array_equal(dset1[...], data)
+
+
+def test_chunked_dataset_unallocated_chunks(tmp_path):
+    name = tmp_path / "unallocated-chunks.hdf5"
+    with h5py.File(name, "w") as f:
+        dset = f.create_dataset("data", shape=(10, 10), chunks=(3, 4), fillvalue=-9.5)
+        dset[0:2, 0:2] = 1
+        dset[9, 9] = 2
+        dset = f.create_dataset("resized", data=np.arange(5), chunks=(2,), maxshape=(None,))
+        dset.resize((9,))
+
+    with h5py.File(name) as hfile, pyfive.File(name) as pfile:
+        for var in ("data", "resized"):
+            assert_array_equal(pfile[var][...], hfile[var][...])
+        assert_array_equal(pfile["data"][4:8, ::3], hfile["data"][4:8, ::3])
+        assert_array_equal(pfile["data"][-1], hfile["data"][-1])
