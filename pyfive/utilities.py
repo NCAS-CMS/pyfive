@@ -3,6 +3,7 @@
 import inspect
 import io
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,50 @@ class Interceptor:
             pos = self._fh.tell()
             print(f"read: {size} bytes at {pos} (called from {func})")
         return self._fh.read(size)
+
+
+class _LocalReader(io.RawIOBase):
+    """Read from an open local file without moving its shared seek position."""
+
+    def __init__(self, fh):
+        # The duplicate survives a concurrent close of the parent file.
+        self._file = io.FileIO(os.dup(fh.fileno()), "rb")
+        self._pos = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def close(self):
+        if hasattr(self, "_file"):
+            self._file.close()
+        super().close()
+
+    def fileno(self):
+        return self._file.fileno()
+
+    def tell(self):
+        return self._pos
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_CUR:
+            offset += self._pos
+        elif whence == os.SEEK_END:
+            offset += os.fstat(self.fileno()).st_size
+        elif whence != os.SEEK_SET:
+            raise ValueError("Invalid whence")
+        if offset < 0:
+            raise ValueError("Negative seek position")
+        self._pos = offset
+        return self._pos
+
+    def readinto(self, buffer):
+        data = os.pread(self.fileno(), len(buffer), self._pos)
+        buffer[: len(data)] = data
+        self._pos += len(data)
+        return len(data)
 
 
 class HDF5OffsetWrapper:

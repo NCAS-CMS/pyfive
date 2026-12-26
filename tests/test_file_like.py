@@ -2,7 +2,9 @@
 
 import io
 import os
+import pickle
 import h5py
+import pytest
 
 import numpy as np
 from numpy.testing import assert_array_equal, assert_almost_equal
@@ -89,3 +91,36 @@ def test_iobytes():
         ds1 = hfile["dataset1"]
         shape = ds1.shape
         assert shape == (21, 16)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace open files")
+@pytest.mark.parametrize("chunks, threads", [(None, 0), ((8,), 0), ((8,), 2)])
+def test_open_dataset_survives_replacement(tmp_path, chunks, threads):
+    path = tmp_path / "data.h5"
+    replacement = tmp_path / "new.h5"
+    for name, value in [(path, 1), (replacement, 2)]:
+        with h5py.File(name, "w") as f:
+            f.create_dataset("data", data=np.full(1024, value), chunks=chunks)
+
+    with pyfive.File(path) as old:
+        data = old.get_lazy_view("data")
+        data.id.set_parallelism(thread_count=threads, btree_parallel=bool(threads))
+        os.replace(replacement, path)
+        with pyfive.File(path) as new:
+            new_data = new["data"]
+            assert_array_equal(new_data[:], 2)
+        assert_array_equal(data[:], 1)
+
+    # A closed parent still allows lazy access by path.
+    assert_array_equal(new_data[:], 2)
+
+
+def test_local_dataset_id_keeps_independent_position():
+    with pyfive.File(LATEST_HDF5_FILE) as f:
+        data = f["dataset1"]
+        position = f._fh.tell()
+        assert_array_equal(data[:], np.arange(4))
+        assert f._fh.tell() == position
+        restored = pickle.loads(pickle.dumps(data.id))
+
+    assert_array_equal(restored.get_data(slice(None), data.fillvalue), np.arange(4))

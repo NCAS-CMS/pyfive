@@ -2,6 +2,7 @@ import numpy as np
 import fsspec.utils as futils
 from collections import namedtuple
 from operator import mul
+from pyfive.utilities import _LocalReader
 from pyfive.indexing import OrthogonalIndexer, ZarrArrayStub
 from pyfive.btree import BTreeV1RawDataChunks
 from pyfive.core import Reference, UNDEFINED_ADDRESS
@@ -12,7 +13,7 @@ from pyfive.misc_low_level import (
     dtype_replace_refs_with_object,
 )
 from pyfive.p5t import P5CompoundType, P5VlenStringType, P5ReferenceType, P5SequenceType
-from io import UnsupportedOperation
+from io import BufferedReader, UnsupportedOperation
 from time import time
 
 import os
@@ -204,7 +205,7 @@ class ChunkRead:
         ``os.pread`` does not advance the file-position pointer, so all
         worker threads share a single open file descriptor safely.
         """
-        fh = open(self._filename, "rb")
+        fh = self._fh  # type: ignore[attr-defined]
         fd = fh.fileno()
 
         def _read_one(item):
@@ -378,6 +379,7 @@ class DatasetID(ChunkRead):
             # Has a file descriptor => Posix
             self.posix = True
             self._filename = fh.name
+            self._local_file = fh
             self.pseudo_chunking_size = 0
 
         self.filter_pipeline = dataobject.filter_pipeline
@@ -416,6 +418,12 @@ class DatasetID(ChunkRead):
                 )
                 if not noindex:
                     self._build_index()
+
+    def __getstate__(self):
+        """Serialized dataset IDs retain the path, not the open descriptor."""
+        state = self.__dict__.copy()
+        state.pop("_local_file", None)
+        return state
 
     def __hash__(self):
         """The hash is based on assuming the file path, the location
@@ -775,11 +783,10 @@ class DatasetID(ChunkRead):
 
         # Case B: POSIX thread pool with os.pread.
         if self.posix and hasattr(os, "pread") and self._thread_count != 0:
-            filename = self._filename
             thread_count = self._thread_count
 
             def fetch_pread(addresses, size):
-                fh_local = open(filename, "rb")
+                fh_local = self._fh
                 fd = fh_local.fileno()
                 try:
                     with ThreadPoolExecutor(max_workers=thread_count) as executor:
@@ -1075,19 +1082,11 @@ class DatasetID(ChunkRead):
 
     @property
     def _fh(self):
-        """Return an open file handle to the parent file.
-
-        When the parent file has been closed, we will need to reopen it
-        to continue to access data. This facility is provided to support
-        thread safe data access. However, now the file is open outside
-        a context manager, the user is responsible for closing it,
-        though it should get closed when the variable instance is
-        garbage collected.
-
-        """
-
+        """Use the open file while possible, then reopen by path for lazy reads."""
         if self.posix:
-            # Posix: Open the file, without caching it.
+            parent = getattr(self, "_local_file", None)
+            if parent is not None and not parent.closed and hasattr(os, "pread"):
+                return BufferedReader(_LocalReader(parent))
             return open(self._filename, "rb")
 
         # Not posix: Use the cached file if it's open, otherwise open
