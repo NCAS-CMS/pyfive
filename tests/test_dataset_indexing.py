@@ -2,6 +2,7 @@
 
 import os
 
+import h5py
 import numpy as np
 from numpy.testing import assert_array_equal
 import pytest
@@ -78,3 +79,24 @@ def test_dataset_indexing_replace_negative_slices():
 def test_dataset_orthogonal_indexing(chunked_file, contiguous_file):
     assert chunked_file["dataset1"].__orthogonal_indexing__ is True
     assert contiguous_file["d"].__orthogonal_indexing__ is False
+
+
+def test_virtual_dataset_reads(tmp_path):
+    path = tmp_path / "virtual.h5"
+    with h5py.File(path, "w") as f:
+        source = f.create_dataset("source", data=np.arange(3.0))
+        layout = h5py.VirtualLayout(shape=source.shape, dtype=source.dtype)
+        layout[:] = h5py.VirtualSource(source)
+        f.create_virtual_dataset("virtual", layout)
+
+    with pyfive.File(path) as f:
+        ds = f["virtual"]
+        assert ds.shape == (3,)
+        assert ds.dtype == np.dtype("float64")
+        with pytest.raises(NotImplementedError, match="virtual"):
+            ds[:]
+
+        out = np.zeros(ds.shape)
+        with pytest.raises(NotImplementedError, match="virtual"):
+            ds.read_direct(out)
+        assert_array_equal(out, 0)
