@@ -507,6 +507,8 @@ class DatasetID(ChunkRead):
                     else:
                         # this is lazily reading only the chunks we need
                         return self._get_selection_via_chunks(args)
+            case 3:  # virtual storage
+                raise NotImplementedError("Reading virtual datasets is not supported")
 
         if no_storage:
             return np.full(self.shape, fillvalue, dtype=self.dtype)[args]
