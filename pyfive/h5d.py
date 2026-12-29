@@ -944,9 +944,7 @@ class DatasetID(ChunkRead):
             # each row segment at its true offset within the dataset,
             # clipping segments which run past the edge of the dataset.
             segment_axis = 0 if self._order == "F" else self.rank - 1
-            other_axes = [
-                axis for axis in range(self.rank) if axis != segment_axis
-            ]
+            other_axes = [axis for axis in range(self.rank) if axis != segment_axis]
             for chunk_coords, chunk_selection, out_selection in indexer:
                 chunk_origin = tuple(
                     coord * size for coord, size in zip(chunk_coords, chunk_shape)
@@ -978,9 +976,7 @@ class DatasetID(ChunkRead):
                             tuple(position), self.shape, order=self._order
                         )
                         fh.seek(
-                            int(
-                                self.data_offset + element_offset * self.dtype.itemsize
-                            )
+                            int(self.data_offset + element_offset * self.dtype.itemsize)
                         )
                         segment = np.frombuffer(
                             fh.read(segment_length * self.dtype.itemsize),
