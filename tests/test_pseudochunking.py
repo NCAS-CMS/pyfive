@@ -39,3 +39,36 @@ def test_get_direct_from_contiguous_with_slice(setup_data):
     via_data = data[10:50, 2:5]
 
     np.testing.assert_array_equal(via_file, via_data)
+
+
+@pytest.fixture
+def setup_multidim_data():
+    # The pseudo-chunk shape derived from this size does not span the
+    # last dimension of the (2, 3, 4, 5) contiguous dataset.
+    file_like = io.BytesIO(DATASET_MULTIDIM_HDF5_FILE.read_bytes())
+    data = np.arange(120).reshape(2, 3, 4, 5)
+    with pyfive.File(file_like, "r") as f:
+        var = f["d"]
+        var.id.set_pseudo_chunk_size(0.00001)
+        yield var, data
+
+
+def test_pseudo_chunk_not_spanning_last_dimension(setup_multidim_data):
+    var, data = setup_multidim_data
+    np.testing.assert_array_equal(var[:], data)
+
+
+def test_pseudo_chunk_not_spanning_last_dimension_slice(setup_multidim_data):
+    var, data = setup_multidim_data
+    np.testing.assert_array_equal(var[1, 1:3, :, 1:4], data[1, 1:3, :, 1:4])
+    np.testing.assert_array_equal(var[:, :, -1, -2:], data[:, :, -1, -2:])
+
+
+def test_pseudo_chunk_smaller_than_element(setup_multidim_data):
+    var, data = setup_multidim_data
+    # Smaller than a single (4-byte) element; this used to loop forever
+    # while deriving the pseudo-chunk shape.
+    var.id.set_pseudo_chunk_size(0.000001)
+    np.testing.assert_array_equal(var[:], data)
+    np.testing.assert_array_equal(var[0, :, 2, 1:4], data[0, :, 2, 1:4])
+
