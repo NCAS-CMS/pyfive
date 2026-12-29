@@ -916,59 +916,83 @@ class DatasetID(ChunkRead):
         """
 
         def __get_pseudo_shape():
-            """Determine an appropriate chunk and stride for a given pseudo chunk size"""
+            """Determine an appropriate chunk shape for a given pseudo chunk size"""
             element_size = self.dtype.itemsize
-            chunk_shape = np.copy(self.shape)
+            chunk_shape = np.array(self.shape, dtype=int)
             while True:
-                chunk_size = np.prod(chunk_shape) * element_size
-                if chunk_size < self.pseudo_chunking_size:
+                chunk_size = int(np.prod(chunk_shape) * element_size)
+                if chunk_size < self.pseudo_chunking_size or np.all(
+                    chunk_shape <= 1
+                ):
+                    # A pseudo-chunk smaller than one element cannot be
+                    # subdivided any further.
                     break
                 for i in range(len(chunk_shape)):
                     if chunk_shape[i] > 1:
                         chunk_shape[i] //= 2
                         break
-            return chunk_shape, chunk_size
-
-        class LocalOffset:
-            def __init__(self, shape, chunk_shape, stride):
-                chunks_per_dim = [
-                    int(np.ceil(a / c)) for a, c in zip(shape, chunk_shape)
-                ]
-                self.chunk_strides = np.cumprod([1] + chunks_per_dim[::-1])[:-1][::-1]
-                self.stride = stride
-
-            def coord_to_offset(self, chunk_coords):
-                linear_offset = sum(
-                    idx * stride
-                    for idx, stride in zip(chunk_coords, self.chunk_strides)
-                )
-                return linear_offset * self.stride
+            return tuple(chunk_shape), chunk_size
 
         fh = self._fh
         if self.pseudo_chunking_size:
-            chunk_shape, stride = __get_pseudo_shape()
-            stride = int(stride)
-            offset_finder = LocalOffset(self.shape, chunk_shape, stride)
+            chunk_shape, _ = __get_pseudo_shape()
             array = ZarrArrayStub(self.shape, chunk_shape)
             indexer = OrthogonalIndexer(args, array)
             out_shape = indexer.shape
             out = np.empty(out_shape, dtype=self.dtype, order=self._order)
-            chunk_size = np.prod(chunk_shape)
-
+            # Only the last dimension is contiguous in C order (the first
+            # in Fortran order), so a pseudo-chunk which does not span
+            # that dimension is not stored as one contiguous block. Read
+            # each row segment at its true offset within the dataset,
+            # clipping segments which run past the edge of the dataset.
+            segment_axis = 0 if self._order == "F" else self.rank - 1
+            other_axes = [axis for axis in range(self.rank) if axis != segment_axis]
             for chunk_coords, chunk_selection, out_selection in indexer:
-                index = self.data_offset + offset_finder.coord_to_offset(chunk_coords)
-                index = int(index)
-                fh.seek(index)
-                chunk_buffer = fh.read(stride)
-                chunk_data = np.frombuffer(chunk_buffer, dtype=self.dtype).copy()
-                if len(chunk_data) < chunk_size:
-                    # last chunk over end of file
-                    padded_chunk_data = np.zeros(chunk_size, dtype=self.dtype)
-                    padded_chunk_data[: len(chunk_data)] = chunk_data
-                    chunk_data = padded_chunk_data
-                out[out_selection] = chunk_data.reshape(chunk_shape, order=self._order)[
-                    chunk_selection
-                ]
+                chunk_origin = tuple(
+                    coord * size for coord, size in zip(chunk_coords, chunk_shape)
+                )
+                valid_shape = tuple(
+                    min(size, dimension - origin)
+                    for size, dimension, origin in zip(
+                        chunk_shape, self.shape, chunk_origin
+                    )
+                )
+                chunk_data = np.empty(chunk_shape, dtype=self.dtype)
+                if self.rank == 0:
+                    fh.seek(int(self.data_offset))
+                    chunk_data[()] = np.frombuffer(
+                        fh.read(self.dtype.itemsize), dtype=self.dtype
+                    )[0]
+                else:
+                    segment_length = valid_shape[segment_axis]
+                    for other_index in np.ndindex(
+                        *(valid_shape[axis] for axis in other_axes)
+                    ):
+                        position = list(chunk_origin)
+                        chunk_index = [slice(None)] * self.rank
+                        for axis, index in zip(other_axes, other_index):
+                            position[axis] += index
+                            chunk_index[axis] = index
+                        chunk_index[segment_axis] = slice(0, segment_length)
+                        element_offset = np.ravel_multi_index(
+                            tuple(position), self.shape, order=self._order
+                        )
+                        fh.seek(
+                            int(
+                                self.data_offset
+                                + element_offset * self.dtype.itemsize
+                            )
+                        )
+                        segment = np.frombuffer(
+                            fh.read(segment_length * self.dtype.itemsize),
+                            dtype=self.dtype,
+                        )
+                        if len(segment) < segment_length:
+                            segment = np.pad(
+                                segment, (0, segment_length - len(segment))
+                            )
+                        chunk_data[tuple(chunk_index)] = segment
+                out[out_selection] = chunk_data[chunk_selection]
 
             if self.posix:
                 fh.close()
