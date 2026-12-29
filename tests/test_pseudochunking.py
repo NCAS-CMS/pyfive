@@ -71,4 +71,3 @@ def test_pseudo_chunk_smaller_than_element(setup_multidim_data):
     var.id.set_pseudo_chunk_size(0.000001)
     np.testing.assert_array_equal(var[:], data)
     np.testing.assert_array_equal(var[0, :, 2, 1:4], data[0, :, 2, 1:4])
-
