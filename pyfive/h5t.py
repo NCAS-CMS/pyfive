@@ -162,6 +162,7 @@ class TypeEnumID(TypeID):
         This is not the same init signature as h5py!
         """
         super().__init__(raw_dtype)
+        self._mapping = raw_dtype.mapping
         self.__reversed = None
 
     @property
@@ -172,21 +173,20 @@ class TypeEnumID(TypeID):
         """
         Get the value associated with an enum name.
         """
-        if self.__reversed == None:
-            # cache for later
-            self.__reversed = {v: k for k, v in self.metadata["enum"].items()}
-        return self.metadata["enum"][name]
+        return self._mapping[name]
 
     def enum_nameof(self, index):
         """
         Determine the name associated with the given value.
         """
+        if self.__reversed is None:
+            self.__reversed = {v: k for k, v in self._mapping.items()}
         return self.__reversed[index]
 
     def __eq__(self, other):
         if type(self) != type(other):
             return False
-        return self.metadata == other.metadata
+        return self._mapping == other._mapping and self.dtype == other.dtype
 
 
 class TypeCompoundID(TypeID):

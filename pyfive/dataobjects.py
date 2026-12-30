@@ -467,7 +467,10 @@ class DataObjects(object):
                 payload = self.msg_data[offset : offset + size]
                 fillvalue = np.frombuffer(payload, self.ptype.dtype, count=1)[0]
         else:
-            fillvalue = 0
+            if self.ptype.dtype == np.dtype("bool"):
+                fillvalue = np.bool_(False)
+            else:
+                fillvalue = 0
         return fillvalue
 
     @property
