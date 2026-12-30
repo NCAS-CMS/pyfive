@@ -129,7 +129,7 @@ class DatatypeMessage(object):
             # we read with padding and without
             name_size = (
                 null_location - self.offset + 1
-                if version == 3
+                if version >= 3
                 else _padded_size(null_location - self.offset + 1, 8)
             )
             name = self.buf[self.offset : self.offset + name_size]
@@ -142,7 +142,7 @@ class DatatypeMessage(object):
                     COMPOUND_PROP_DESC_V1, self.buf, self.offset
                 )
                 self.offset += COMPOUND_PROP_DESC_V1_SIZE
-            elif version == 3:
+            elif version >= 3:
                 # according HDF5 manual
                 # https://support.hdfgroup.org/documentation/hdf5/latest/_f_m_t4.html#subsec_fmt4_intro_doc
                 offset_len = max(1, (datatype_msg["size"] - 1).bit_length() + 7 >> 3)
@@ -196,19 +196,16 @@ class DatatypeMessage(object):
         num_members = enum_msg["number_of_members"]
         value_size = enum_msg["size"]
         enum_keys = []
-        dtype = DatatypeMessage(self.buf, self.offset).ptype.dtype
-        self.offset += 12
-        # An extra 4 bytes are read as part of establishing the data type
-        # FIXME:ENUM Need to be sure that some other base type in the future
-        # wouldn't silently need more bytes and screw this all up. Should
-        # probably put some check/error handling around this.
+        base_msg = DatatypeMessage(self.buf, self.offset)
+        dtype = base_msg.ptype.dtype
+        self.offset = base_msg.offset
         # now get the keys
         version = (datatype_msg["class_and_version"] >> 4) & 0x0F
         for _ in range(num_members):
             null_location = self.buf.index(b"\x00", self.offset)
             name_size = (
                 null_location - self.offset + 1
-                if version == 3
+                if version >= 3
                 else _padded_size(null_location - self.offset + 1, 8)
             )
             name = self.buf[self.offset : self.offset + name_size]
@@ -217,7 +214,10 @@ class DatatypeMessage(object):
             enum_keys.append(name)
         # now get the values
         nbytes = value_size * num_members
-        values = np.frombuffer(self.buf[self.offset :], dtype=dtype, count=num_members)
+        values = np.frombuffer(
+            self.buf, dtype=dtype, count=num_members, offset=self.offset
+        )
+        self.offset += nbytes
         enum_dict = {k: v for k, v in zip(enum_keys, values)}
         return P5EnumType(dtype, enum_dict)
 

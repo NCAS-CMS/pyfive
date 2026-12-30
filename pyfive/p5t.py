@@ -68,7 +68,17 @@ class P5EnumType(P5Type):
         self.mapping = mapping
         self.is_atomic = True
 
+    @property
+    def is_bool(self):
+        return (
+            self.base_dtype.kind in ("i", "u")
+            and self.base_dtype.itemsize == 1
+            and self.mapping == {"FALSE": 0, "TRUE": 1}
+        )
+
     def _build_dtype(self):
+        if self.is_bool:
+            return np.dtype("bool")
         return np.dtype(self.base_dtype, metadata={"enum": self.mapping})
 
 
